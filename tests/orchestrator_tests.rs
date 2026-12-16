@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use pingpong_acp::acp_bridge::AcpClientBridge;
 use pingpong_acp::config::{AgentConfig, ModelEndpointConfig, ProviderKind, ReviewRoundLimit};
 use pingpong_acp::llm::{
-    LlmClient, LlmClientFactory, LlmError, LlmRequest, LlmResponse, LlmStopReason, LlmStreamEvent,
-    ToolCallRequest, ToolChoice,
+    LlmClient, LlmClientFactory, LlmError, LlmMessage, LlmRequest, LlmResponse, LlmStopReason,
+    LlmStreamEvent, ToolCallRequest, ToolChoice,
 };
 use pingpong_acp::orchestrator::{ConversationHistories, DualModelOrchestrator, ReviewVerdict};
 use pingpong_acp::tools::{PermissionPolicy, resolve_workspace_path, resolve_workspace_path_with_roots};
@@ -73,16 +73,30 @@ impl LlmClient for ScriptedClient {
         cancel: &CancellationToken,
         stream_tx: Option<mpsc::UnboundedSender<LlmStreamEvent>>,
     ) -> Result<LlmResponse, LlmError> {
+        let is_final_synthesis = request.tools.is_empty()
+            && request.tool_choice == ToolChoice::None
+            && request.messages.last().is_some_and(|m| match m {
+                LlmMessage::User { text } => {
+                    text.contains("Now write the FINAL, clean, standalone output")
+                }
+                _ => false,
+            });
         self.seen_requests.lock().await.push(request);
         if let Some(notify) = &self.started_notify {
             notify.notify_one();
         }
-        let action = self
-            .actions
-            .lock()
-            .await
-            .pop_front()
-            .expect("scripted client ran out of responses");
+        let action = match self.actions.lock().await.pop_front() {
+            Some(a) => a,
+            None if is_final_synthesis => {
+                ScriptAction::Respond(LlmResponse {
+                    text: "Final synthesized output from scripted implementer.".to_string(),
+                    thought: None,
+                    tool_calls: Vec::new(),
+                    stop_reason: LlmStopReason::EndTurn,
+                })
+            }
+            None => panic!("scripted client ran out of responses"),
+        };
 
         match action {
             ScriptAction::WaitUntilCancelled => {
@@ -514,7 +528,7 @@ async fn scenario_2_changes_requested_then_approved_round_2() {
     assert!(disk.contains("Option<i32>"));
 
     let transcript = bridge.full_message_text().await;
-    assert!(transcript.contains("Blocking issues caught and resolved:** 1"));
+    assert!(transcript.contains("Issues resolved:** 1"));
 }
 
 #[tokio::test]
@@ -1219,8 +1233,10 @@ async fn hitting_tool_step_budget_wraps_up_and_hands_off_to_reviewer() {
     assert_eq!(outcome.final_verdict, Some(ReviewVerdict::Approved));
 
     let ireqs = impl_reqs.lock().await;
-    assert_eq!(ireqs.len(), 2);
+    assert_eq!(ireqs.len(), 3);
     assert_eq!(ireqs[1].tool_choice, ToolChoice::None);
+    assert!(ireqs[2].tools.is_empty());
+    assert_eq!(ireqs[2].tool_choice, ToolChoice::None);
 
     let rreqs = rev_reqs.lock().await;
     assert_eq!(rreqs.len(), 1);
@@ -1394,6 +1410,92 @@ async fn continuous_mode_keeps_ping_ponging_past_approval_until_cancelled() {
     assert!(transcript.contains("[Round 1 (Continuous) - Implementer: gemini-4-neon]"));
     assert!(transcript.contains("Continuous mode is active; continuing to Round 2"));
     assert!(transcript.contains("[Round 3 (Continuous) - Implementer: gemini-4-neon]"));
+}
+
+#[tokio::test]
+async fn implementer_outputs_final_approved_deliverable_with_no_tools() {
+    let dir = TempDir::new().unwrap();
+    let bridge = MockAcpBridge::new(ClientCapabilities::new(), vec![]);
+
+    let (impl_client, impl_reqs) = ScriptedClient::new(vec![
+        respond_text("Draft 1 with an error."),
+        respond_text("Revised Draft 2 fixing the error."),
+        respond_text("CLEAN FINAL AUDIT REPORT: Only validated findings remain."),
+    ]);
+    let (rev_client, _rev_reqs) = ScriptedClient::new(vec![
+        respond_tools(vec![tool_call(
+            "r1",
+            "submit_review",
+            json!({
+                "verdict": "CHANGES_REQUESTED",
+                "summary": "Fix factual error in draft 1.",
+                "blocking_issues": [{
+                    "file": "audit.md",
+                    "line": 10,
+                    "severity": "high",
+                    "description": "Incorrect claim about iota",
+                    "suggested_fix": "Retract no-op claim"
+                }],
+                "non_blocking_notes": []
+            }),
+        )]),
+        respond_tools(vec![tool_call(
+            "r2",
+            "submit_review",
+            json!({
+                "verdict": "APPROVED",
+                "summary": "All claims verified against source.",
+                "blocking_issues": [],
+                "non_blocking_notes": []
+            }),
+        )]),
+    ]);
+
+    let factory = Arc::new(DualMockFactory {
+        implementer_model: "gemini-4-neon".to_string(),
+        implementer: impl_client,
+        reviewer: rev_client,
+    });
+
+    let orch = DualModelOrchestrator::new(
+        SessionId::new("sess-final-output"),
+        dir.path().to_path_buf(),
+        test_config(4),
+        bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory,
+    );
+
+    let mut histories = ConversationHistories::default();
+    let cancel = CancellationToken::new();
+    let outcome = orch
+        .run_turn(
+            &[ContentBlock::from("Audit the module")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.rounds_completed, 2);
+    assert_eq!(outcome.final_verdict, Some(ReviewVerdict::Approved));
+
+    // Verify the finalization request sent to Implementer had NO tools and ToolChoice::None.
+    let ireqs = impl_reqs.lock().await;
+    assert_eq!(ireqs.len(), 3);
+    assert!(ireqs[2].tools.is_empty());
+    assert_eq!(ireqs[2].tool_choice, ToolChoice::None);
+
+    // Verify the clean final deliverable appears AFTER the Final Approved Output header at the bottom.
+    let transcript = bridge.full_message_text().await;
+    let header_pos = transcript
+        .find("### Final Approved Output")
+        .expect("final header present");
+    let final_pos = transcript
+        .find("CLEAN FINAL AUDIT REPORT: Only validated findings remain.")
+        .expect("final implementer output present");
+    assert!(final_pos > header_pos);
 }
 
 #[test]

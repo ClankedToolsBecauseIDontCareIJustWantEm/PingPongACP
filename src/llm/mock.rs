@@ -118,11 +118,22 @@ impl LlmClient for EnvMockClient {
         }
 
         // Implementer mock response
+        let is_final_synthesis = request.tools.is_empty()
+            && request.messages.last().is_some_and(|m| match m {
+                super::LlmMessage::User { text } => {
+                    text.contains("Now write the FINAL, clean, standalone output")
+                }
+                _ => false,
+            });
         let thought = format!("Planning implementation with mock model {} (call {}).", self.model, step);
-        let text = format!(
-            "Completed mock implementation pass {} using {}.",
-            step, self.model
-        );
+        let text = if is_final_synthesis {
+            format!("Final approved deliverable from {}.", self.model)
+        } else {
+            format!(
+                "Completed mock implementation pass {} using {}.",
+                step, self.model
+            )
+        };
         if let Some(tx) = &stream_tx {
             let _ = tx.send(LlmStreamEvent::ThoughtDelta(thought.clone()));
             let _ = tx.send(LlmStreamEvent::TextDelta(text.clone()));

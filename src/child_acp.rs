@@ -60,6 +60,8 @@ pub struct ChildTurnContext {
     pub tool_prefix: String,
     pub yolo_mode: bool,
     pub reviewer_can_run_tests: bool,
+    /// When true (e.g. post-approval final presentation step), block all file writes and commands.
+    pub forbid_mutations: bool,
     pub cancel: CancellationToken,
 }
 
@@ -345,6 +347,7 @@ impl ChildAcpSession {
                                         s.ctx.tool_prefix.clone(),
                                         s.ctx.yolo_mode,
                                         s.ctx.reviewer_can_run_tests,
+                                        s.ctx.forbid_mutations,
                                         s.ctx.cancel.clone(),
                                     )
                                 })
@@ -356,6 +359,7 @@ impl ChildAcpSession {
                                 tool_prefix,
                                 yolo_mode,
                                 reviewer_can_run_tests,
+                                forbid_mutations,
                                 cancel,
                             )) = snapshot
                             else {
@@ -365,11 +369,21 @@ impl ChildAcpSession {
                                 return Ok(());
                             };
 
+                            let effective_role = if forbid_mutations {
+                                ChildRole::Reviewer
+                            } else {
+                                role
+                            };
+                            let effective_rev_tests = if forbid_mutations {
+                                false
+                            } else {
+                                reviewer_can_run_tests
+                            };
                             let decision = decide_child_permission(
-                                role,
+                                effective_role,
                                 &req,
                                 yolo_mode,
-                                reviewer_can_run_tests,
+                                effective_rev_tests,
                             );
 
                             let response = match decision {
@@ -495,18 +509,31 @@ impl ChildAcpSession {
                                 }
                             };
 
-                            let (bridge, outer_sid, cancel) = {
+                            let (bridge, outer_sid, forbid_mutations, cancel) = {
                                 let guard = write_turn.lock().await;
                                 if let Some(s) = guard.as_ref() {
                                     (
                                         s.ctx.bridge.clone(),
                                         s.ctx.outer_session_id.clone(),
+                                        s.ctx.forbid_mutations,
                                         s.ctx.cancel.clone(),
                                     )
                                 } else {
-                                    (fallback_bridge, fallback_sid, CancellationToken::new())
+                                    (
+                                        fallback_bridge,
+                                        fallback_sid,
+                                        false,
+                                        CancellationToken::new(),
+                                    )
                                 }
                             };
+
+                            if forbid_mutations {
+                                let _ = responder.respond_with_error(Error::invalid_params().data(
+                                    "Permission denied: post-approval final output step is strictly read-only",
+                                ));
+                                return Ok(());
+                            }
 
                             let old_text = tokio::fs::read_to_string(&resolved).await.ok();
                             let write_res = if bridge.client_capabilities().fs.write_text_file {
@@ -557,13 +584,14 @@ impl ChildAcpSession {
                         let fallback_bridge = term_create_bridge.clone();
                         let fallback_sid = term_create_sid.clone();
                         cx.spawn(async move {
-                            let (bridge, outer_sid, rev_tests, cancel) = {
+                            let (bridge, outer_sid, rev_tests, forbid_mutations, cancel) = {
                                 let guard = term_turn.lock().await;
                                 if let Some(s) = guard.as_ref() {
                                     (
                                         s.ctx.bridge.clone(),
                                         s.ctx.outer_session_id.clone(),
                                         s.ctx.reviewer_can_run_tests,
+                                        s.ctx.forbid_mutations,
                                         s.ctx.cancel.clone(),
                                     )
                                 } else {
@@ -571,10 +599,18 @@ impl ChildAcpSession {
                                         fallback_bridge,
                                         fallback_sid,
                                         default_rev_tests,
+                                        false,
                                         CancellationToken::new(),
                                     )
                                 }
                             };
+
+                            if forbid_mutations {
+                                let _ = responder.respond_with_error(Error::invalid_params().data(
+                                    "Permission denied: post-approval final output step cannot run terminal commands",
+                                ));
+                                return Ok(());
+                            }
 
                             if role == ChildRole::Reviewer {
                                 if !rev_tests {

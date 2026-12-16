@@ -483,7 +483,7 @@ impl DualModelOrchestrator {
                     let final_id = MessageId::new(format!("final-{}", Uuid::new_v4()));
                     self.emit_message_chunk(
                         &final_id,
-                        format_final_approved_summary(
+                        format_final_approved_header(
                             &impl_label,
                             &rev_label,
                             &round_records,
@@ -491,6 +491,26 @@ impl DualModelOrchestrator {
                         ),
                     )
                     .await;
+
+                    let final_stop = self
+                        .run_implementer_final_output(
+                            implementer_client.as_deref(),
+                            &child_pool,
+                            &user_goal,
+                            &round_records,
+                            &ground_truth,
+                            histories,
+                            &final_id,
+                            round,
+                            round_limit,
+                            cancel,
+                        )
+                        .await;
+                    if matches!(final_stop, PhaseStop::Cancelled) || cancel.is_cancelled() {
+                        return Ok(cancelled_outcome(round_records));
+                    }
+
+                    self.checkpoint_histories(histories);
                     self.emit_plan(&PlanStage::Done, round_limit).await;
 
                     return Ok(OrchestratorOutcome {
@@ -624,6 +644,7 @@ impl DualModelOrchestrator {
             tool_prefix: format!("r{round}-impl"),
             yolo_mode: self.config.yolo_mode,
             reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+            forbid_mutations: false,
             cancel: cancel.clone(),
         };
 
@@ -716,6 +737,7 @@ impl DualModelOrchestrator {
             tool_prefix: format!("r{round}-rev"),
             yolo_mode: self.config.yolo_mode,
             reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+            forbid_mutations: false,
             cancel: cancel.clone(),
         };
 
@@ -776,6 +798,7 @@ Reply ONLY with a single fenced ```json block matching:\n\
                 tool_prefix: format!("r{round}-rev-retry"),
                 yolo_mode: self.config.yolo_mode,
                 reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+                forbid_mutations: false,
                 cancel: cancel.clone(),
             };
             if let Ok(retry_out) = child
@@ -828,6 +851,139 @@ Reply ONLY with a single fenced ```json block matching:\n\
             },
             stop_reason: PhaseStop::Completed,
         })
+    }
+
+    /// Ask the Implementer model (with mutations strictly forbidden) to output a clean, standalone
+    /// final deliverable at the bottom of the thread once the Reviewer has approved. Falls back to
+    /// the last approved Implementer output verbatim if the model call fails or returns empty.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_implementer_final_output(
+        &self,
+        implementer_client: Option<&dyn LlmClient>,
+        child_pool: &ChildSessionPool,
+        user_goal: &str,
+        rounds: &[RoundRecord],
+        diff: &GroundTruthDiff,
+        histories: &mut ConversationHistories,
+        final_msg_id: &MessageId,
+        round: usize,
+        round_limit: ReviewRoundLimit,
+        cancel: &CancellationToken,
+    ) -> PhaseStop {
+        if cancel.is_cancelled() {
+            return PhaseStop::Cancelled;
+        }
+
+        let final_prompt = build_implementer_final_output_prompt(user_goal, rounds, diff);
+        let fallback_text = rounds
+            .last()
+            .map(|r| r.implementer_summary.trim())
+            .unwrap_or("")
+            .to_string();
+
+        if let Some(client) = implementer_client {
+            histories.implementer.push(LlmMessage::User {
+                text: final_prompt,
+            });
+            let system_prompt = build_implementer_system_prompt(
+                &self.cwd,
+                &self.additional_directories,
+                round,
+                round_limit,
+            );
+            let req = LlmRequest {
+                system_prompt,
+                messages: histories.implementer.clone(),
+                tools: Vec::new(),
+                tool_choice: ToolChoice::None,
+                max_tokens: None,
+                temperature: None,
+            };
+
+            let resp = self
+                .complete_with_streaming(client, req, final_msg_id, cancel)
+                .await;
+
+            match resp {
+                Ok(r) if !r.text.trim().is_empty() => {
+                    histories.implementer.push(LlmMessage::Assistant {
+                        text: r.text,
+                        thought: r.thought,
+                        tool_calls: Vec::new(),
+                    });
+                    return PhaseStop::Completed;
+                }
+                Err(LlmError::Cancelled) => {
+                    histories.implementer.pop();
+                    return PhaseStop::Cancelled;
+                }
+                _ => {
+                    // Remove the unsanswered finalization prompt and fall back to the exact
+                    // Reviewer-approved Implementer output so the user always sees it at the end.
+                    histories.implementer.pop();
+                }
+            }
+        } else {
+            // Child ACP Implementer: reuse live session with mutations strictly forbidden.
+            if let Ok((child, _)) = child_pool
+                .get_or_connect(ChildConnectParams {
+                    role: ChildRole::Implementer,
+                    endpoint: self.config.implementer.clone(),
+                    outer_session_id: self.session_id.clone(),
+                    cwd: self.cwd.clone(),
+                    additional_directories: self.additional_directories.clone(),
+                    bridge: self.bridge.clone(),
+                    yolo_mode: self.config.yolo_mode,
+                    reviewer_can_run_tests: false,
+                    resume_session_id: histories.child_implementer_session_id.clone(),
+                    status_msg_id: Some(final_msg_id.clone()),
+                    cancel: cancel.clone(),
+                })
+                .await
+            {
+                let thought_msg_id = MessageId::new(format!("final-thought-{}", Uuid::new_v4()));
+                let turn_ctx = ChildTurnContext {
+                    outer_session_id: self.session_id.clone(),
+                    bridge: self.bridge.clone(),
+                    msg_id: final_msg_id.clone(),
+                    thought_msg_id,
+                    tool_prefix: "final-impl".to_string(),
+                    yolo_mode: self.config.yolo_mode,
+                    reviewer_can_run_tests: false,
+                    forbid_mutations: true,
+                    cancel: cancel.clone(),
+                };
+                match child
+                    .prompt(vec![ContentBlock::from(final_prompt)], turn_ctx)
+                    .await
+                {
+                    Ok(out) => {
+                        let stop = map_acp_stop_reason(out.stop_reason);
+                        if matches!(stop, PhaseStop::Cancelled) {
+                            return PhaseStop::Cancelled;
+                        }
+                        if !out.text.trim().is_empty() {
+                            histories.implementer.push(LlmMessage::Assistant {
+                                text: out.text,
+                                thought: None,
+                                tool_calls: Vec::new(),
+                            });
+                            return PhaseStop::Completed;
+                        }
+                    }
+                    Err(_) if cancel.is_cancelled() => return PhaseStop::Cancelled,
+                    Err(_) => {}
+                }
+            } else if cancel.is_cancelled() {
+                return PhaseStop::Cancelled;
+            }
+        }
+
+        if !fallback_text.is_empty() {
+            self.emit_message_chunk(final_msg_id, format!("{fallback_text}\n"))
+                .await;
+        }
+        PhaseStop::Completed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1707,7 +1863,7 @@ fn format_review_report(report: &ReviewReport) -> String {
     out
 }
 
-fn format_final_approved_summary(
+fn format_final_approved_header(
     impl_model: &str,
     rev_model: &str,
     rounds: &[RoundRecord],
@@ -1721,16 +1877,13 @@ fn format_final_approved_summary(
         .sum();
 
     let mut out = format!(
-        "\n\n---\n### Final Summary (Approved after {total_rounds} round{})\n\n\
-- **Implementer:** `{impl_model}`\n\
-- **Reviewer:** `{rev_model}`\n\
-- **Review rounds:** {total_rounds}\n\
-- **Blocking issues caught and resolved:** {caught_and_fixed}\n",
+        "\n\n---\n### Final Approved Output\n\n\
+> **Approved** after {total_rounds} round{} · **Implementer:** `{impl_model}` · **Reviewer:** `{rev_model}` · **Issues resolved:** {caught_and_fixed}\n",
         if total_rounds == 1 { "" } else { "s" }
     );
 
     if !diff.changed_files.is_empty() {
-        out.push_str("- **Modified files:** ");
+        out.push_str("> **Modified files:** ");
         out.push_str(
             &diff
                 .changed_files
@@ -1743,12 +1896,58 @@ fn format_final_approved_summary(
     }
 
     if let Some(last) = rounds.last() {
+        let signoff = last.review.summary.trim();
+        if !signoff.is_empty() {
+            out.push_str(&format!("> **Reviewer sign-off:** {signoff}\n"));
+        }
+    }
+
+    out.push('\n');
+    out
+}
+
+fn build_implementer_final_output_prompt(
+    user_goal: &str,
+    rounds: &[RoundRecord],
+    diff: &GroundTruthDiff,
+) -> String {
+    let total_rounds = rounds.len();
+    let mut out = format!(
+        "The Reviewer has APPROVED your work after {total_rounds} round{}.\n",
+        if total_rounds == 1 { "" } else { "s" }
+    );
+
+    if let Some(last) = rounds.last() {
+        let summary = last.review.summary.trim();
+        if !summary.is_empty() {
+            out.push_str(&format!("Reviewer sign-off: {summary}\n"));
+        }
+        if !last.review.non_blocking_notes.is_empty() {
+            out.push_str("Reviewer non-blocking notes:\n");
+            for note in &last.review.non_blocking_notes {
+                out.push_str(&format!("- {note}\n"));
+            }
+        }
+    }
+
+    if !diff.changed_files.is_empty() {
         out.push_str(&format!(
-            "\n**Final Reviewer Sign-off:** {}\n",
-            last.review.summary.trim()
+            "Workspace files modified across the task: {}\n",
+            diff.changed_files.join(", ")
         ));
     }
 
+    out.push_str(&format!(
+        "\nOriginal user request:\n{user_goal}\n\n\
+Now write the FINAL, clean, standalone output directly for the user at the bottom of the thread so \
+they can rely on this single message without scrolling back through earlier review rounds.\n\n\
+Strict rules:\n\
+- Do NOT call any tools, run commands, or modify any files.\n\
+- Do NOT include review-round meta-chatter (avoid phrases like 'Updated to address Round 2 comments' or references to earlier rejected drafts).\n\
+- Stay strictly faithful to what the Reviewer just approved — do not introduce new unreviewed changes or claims.\n\
+- If the task was an audit, code review, analysis, design proposal, or written deliverable (no workspace file edits): output the COMPLETE, clean, final agreed version in full.\n\
+- If the task involved workspace code changes: output a clear, self-contained final summary of the agreed changes, key modified files, verification performed, and any caveats."
+    ));
     out
 }
 

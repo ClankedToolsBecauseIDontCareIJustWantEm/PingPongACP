@@ -432,6 +432,7 @@ async fn in_process_child_acp_enforces_readonly_reviewer_and_selects_mode_and_mo
                 tool_prefix: "r1-rev".to_string(),
                 yolo_mode: true,
                 reviewer_can_run_tests: false,
+                forbid_mutations: false,
                 cancel: CancellationToken::new(),
             },
         )
@@ -570,6 +571,30 @@ for raw in sys.stdin:
             with open(state_file) as f:
                 st = json.load(f)
             target = os.path.join(st["cwd"], "app.txt")
+            if turn_count == 3:
+                # Post-approval final output turn: verify fs/write_text_file is blocked!
+                write_attempt = send_request("fs/write_text_file", {
+                    "sessionId": sid,
+                    "path": target,
+                    "content": "unreviewed post-approval mutation\n",
+                })
+                st["finalize_write_blocked"] = "error" in (write_attempt or {})
+                with open(state_file, "w") as f:
+                    json.dump(st, f)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "CLEAN FINAL AGREED OUTPUT: app.txt updated to v2 fixed."}
+                        }
+                    }
+                })
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+                continue
+
             content = "v1 buggy\n" if turn_count == 1 else "v2 fixed\n"
             send({
                 "jsonrpc": "2.0",
@@ -738,10 +763,11 @@ for raw in sys.stdin:
     let rev_st: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&rev_state).unwrap()).unwrap();
     assert_eq!(impl_st["new_sessions"], 1);
+    assert_eq!(impl_st["finalize_write_blocked"], true);
     assert_eq!(rev_st["new_sessions"], 1);
     assert_eq!(rev_st["has_openai_key"], false);
 
-    // Verify prefixed child ToolCalls were forwarded to Zed!
+    // Verify prefixed child ToolCalls AND clean final Implementer output were forwarded to Zed!
     let updates = bridge.updates.lock().await;
     assert!(updates.iter().any(|u| matches!(
         u,
@@ -751,6 +777,18 @@ for raw in sys.stdin:
         u,
         SessionUpdate::ToolCall(tc) if tc.tool_call_id.0.as_ref() == "r2-impl-write-2"
     )));
+    let combined_text: String = updates
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::AgentMessageChunk(c) => match &c.content {
+                ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(combined_text.contains("### Final Approved Output"));
+    assert!(combined_text.contains("CLEAN FINAL AGREED OUTPUT: app.txt updated to v2 fixed."));
 
     pool.shutdown_all().await;
 
