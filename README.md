@@ -79,6 +79,8 @@ Open Zed's Agent Panel, start a new thread, and select **Dual-Model Review Agent
 | `REVIEWER_CAN_RUN_TESTS` | `false` | Allow Reviewer to run read-only test/lint commands |
 | `YOLO_MODE` | `false` | Auto-approve edits, deletions, commands, and MCP tools without prompting |
 | `MAX_TOOL_STEPS_PER_PHASE` | `100` | Tool-call budget per phase (`0` = unlimited); wraps up gracefully if hit |
+| `OPENAI_API_MODE` | *(auto)* | Force `responses` or `chat_completions` (`openai` defaults to `/v1/responses`, `openai-compatible` defaults to `/v1/chat/completions`) |
+| `OPENAI_REASONING_EFFORT` | *(model default)* | Optional OpenAI reasoning effort (`low`, `medium`, `high`, etc.) |
 | `IMPLEMENTER_MODEL_OPTIONS` | *(built-in list)* | Comma-separated model choices for Zed's composer dropdown |
 | `REVIEWER_MODEL_OPTIONS` | *(built-in list)* | Comma-separated reviewer choices for Zed's composer dropdown |
 | `RUST_LOG` | `info` | Log verbosity (written strictly to `stderr`) |

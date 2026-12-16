@@ -680,7 +680,7 @@ impl DualModelOrchestrator {
                 tools: tools.clone(),
                 tool_choice,
                 max_tokens: None,
-                temperature: Some(0.0),
+                temperature: None,
             };
 
             let resp = match self.complete_with_streaming(client, req, msg_id, cancel).await {

@@ -221,11 +221,16 @@ impl LlmClientFactory for DefaultLlmClientFactory {
                             .to_string(),
                     }
                 })?;
+                let default_mode = match endpoint.provider {
+                    ProviderKind::OpenAi => openai::OpenAiApiMode::Responses,
+                    _ => openai::OpenAiApiMode::ChatCompletions,
+                };
                 Ok(Arc::new(openai::OpenAiClient::new(
                     self.http.clone(),
                     endpoint.model.clone(),
                     api_key,
                     endpoint.resolve_base_url(),
+                    default_mode,
                 )))
             }
             ProviderKind::Anthropic => {
