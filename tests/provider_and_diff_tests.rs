@@ -1,7 +1,7 @@
 use std::process::Command;
 
-use dual_acp::config::{AgentConfig, ProviderKind};
-use dual_acp::diff::WorkspaceBaseline;
+use pingpong_acp::config::{AgentConfig, ProviderKind, ReviewRoundLimit};
+use pingpong_acp::diff::WorkspaceBaseline;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -115,4 +115,20 @@ fn config_provider_inference_and_model_switching() {
     cfg.reviewer.provider = ProviderKind::OpenAiCompatible;
     cfg.set_reviewer_model("gemini-4-neon".to_string());
     assert_eq!(cfg.reviewer.provider, ProviderKind::OpenAiCompatible);
+
+    assert_eq!(ReviewRoundLimit::parse("0"), Some(ReviewRoundLimit::Unlimited));
+    assert_eq!(
+        ReviewRoundLimit::parse("unlimited"),
+        Some(ReviewRoundLimit::Unlimited)
+    );
+    assert_eq!(
+        ReviewRoundLimit::parse("forever"),
+        Some(ReviewRoundLimit::Continuous)
+    );
+    assert_eq!(
+        ReviewRoundLimit::parse("continuous"),
+        Some(ReviewRoundLimit::Continuous)
+    );
+    assert_eq!(ReviewRoundLimit::parse("12"), Some(ReviewRoundLimit::Finite(12)));
+    assert_eq!(ReviewRoundLimit::parse("bogus"), None);
 }

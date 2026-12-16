@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::acp_bridge::AcpClientBridge;
-use crate::config::AgentConfig;
+use crate::child_acp::{ChildConnectParams, ChildRole, ChildSessionPool, ChildTurnContext};
+use crate::config::{AgentConfig, ReviewRoundLimit};
 use crate::diff::{GroundTruthDiff, WorkspaceBaseline};
 use crate::llm::{
     LlmClient, LlmClientFactory, LlmError, LlmMessage, LlmRequest, LlmResponse, LlmStopReason,
@@ -84,10 +85,16 @@ pub struct RoundRecord {
 }
 
 /// Persistent conversation histories for one ACP session.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ConversationHistories {
     pub implementer: Vec<LlmMessage>,
     pub reviewer: Vec<LlmMessage>,
+    /// Optional persisted child ACP session ID for the Implementer (used to resume subscription CLI threads).
+    #[serde(default)]
+    pub child_implementer_session_id: Option<String>,
+    /// Optional persisted child ACP session ID for the Reviewer (used to resume subscription CLI threads).
+    #[serde(default)]
+    pub child_reviewer_session_id: Option<String>,
 }
 
 /// Result of running a full prompt turn through the orchestrator state machine.
@@ -116,6 +123,9 @@ enum PlanStage {
     Done,
 }
 
+/// Callback invoked after each completed review round to persist LLM conversation histories.
+pub type HistoryCheckpointHook = Arc<dyn Fn(&ConversationHistories) + Send + Sync>;
+
 /// Deterministic Implementer–Reviewer state machine.
 pub struct DualModelOrchestrator {
     session_id: SessionId,
@@ -126,6 +136,8 @@ pub struct DualModelOrchestrator {
     permissions: Arc<Mutex<PermissionPolicy>>,
     llm_factory: Arc<dyn LlmClientFactory>,
     mcp: Option<Arc<McpManager>>,
+    child_pool: Option<Arc<ChildSessionPool>>,
+    on_history_checkpoint: Option<HistoryCheckpointHook>,
 }
 
 impl DualModelOrchestrator {
@@ -146,6 +158,8 @@ impl DualModelOrchestrator {
             permissions,
             llm_factory,
             mcp: None,
+            child_pool: None,
+            on_history_checkpoint: None,
         }
     }
 
@@ -159,6 +173,22 @@ impl DualModelOrchestrator {
         self
     }
 
+    pub fn with_child_pool(mut self, pool: Arc<ChildSessionPool>) -> Self {
+        self.child_pool = Some(pool);
+        self
+    }
+
+    pub fn with_history_checkpoint(mut self, hook: HistoryCheckpointHook) -> Self {
+        self.on_history_checkpoint = Some(hook);
+        self
+    }
+
+    fn checkpoint_histories(&self, histories: &ConversationHistories) {
+        if let Some(hook) = &self.on_history_checkpoint {
+            hook(histories);
+        }
+    }
+
     /// Execute the entire Implementer <-> Reviewer loop for one `session/prompt` turn.
     pub async fn run_turn(
         &self,
@@ -170,8 +200,23 @@ impl DualModelOrchestrator {
             return Ok(cancelled_outcome(Vec::new()));
         }
 
-        let implementer_client = self.llm_factory.create(&self.config.implementer)?;
-        let reviewer_client = self.llm_factory.create(&self.config.reviewer)?;
+        let implementer_client = if self.config.implementer.provider.is_acp() {
+            None
+        } else {
+            Some(self.llm_factory.create(&self.config.implementer)?)
+        };
+        let reviewer_client = if self.config.reviewer.provider.is_acp() {
+            None
+        } else {
+            Some(self.llm_factory.create(&self.config.reviewer)?)
+        };
+        let child_pool = self
+            .child_pool
+            .clone()
+            .unwrap_or_else(|| Arc::new(ChildSessionPool::new()));
+
+        let impl_label = self.config.implementer.display_label();
+        let rev_label = self.config.reviewer.display_label();
 
         // Step 1: Initialize Turn Context & capture baseline snapshot
         let reader_tools = ToolExecutor::new(
@@ -198,9 +243,10 @@ impl DualModelOrchestrator {
 
         let baseline =
             WorkspaceBaseline::capture_roots(&self.cwd, &self.additional_directories).await;
-        let max_rounds = self.config.max_review_rounds.max(1);
+        let round_limit = self.config.max_review_rounds;
 
         // Append initial user goal to Implementer's conversation history.
+        let mut current_impl_prompt = user_goal.clone();
         histories.implementer.push(LlmMessage::User {
             text: user_goal.clone(),
         });
@@ -208,10 +254,12 @@ impl DualModelOrchestrator {
         let mut round_records: Vec<RoundRecord> = Vec::new();
         let mut all_recorded_edits: Vec<RecordedFileEdit> = Vec::new();
 
-        for round in 1..=max_rounds {
+        for round in 1usize.. {
             if cancel.is_cancelled() {
                 return Ok(cancelled_outcome(round_records));
             }
+
+            let round_label = round_limit.format_round_label(round);
 
             // Emit live checklist plan update
             let stage = if round == 1 {
@@ -219,43 +267,56 @@ impl DualModelOrchestrator {
             } else {
                 PlanStage::Revise(round)
             };
-            self.emit_plan(&stage, max_rounds).await;
+            self.emit_plan(&stage, round_limit).await;
 
             // Step 2: Implementer Phase (Model A)
             let impl_msg_id = MessageId::new(format!("impl-r{round}-{}", Uuid::new_v4()));
             self.emit_message_chunk(
                 &impl_msg_id,
-                format!(
-                    "\n### [Round {round}/{max_rounds} - Implementer: {}]\n\n",
-                    self.config.implementer.model
-                ),
+                format!("\n### [{round_label} - Implementer: {impl_label}]\n\n"),
             )
             .await;
 
-            let impl_executor = ToolExecutor::new(
-                self.session_id.clone(),
-                self.cwd.clone(),
-                self.bridge.clone(),
-                self.permissions.clone(),
-                ToolAccessMode::Implementer,
-            )
-            .with_additional_roots(self.additional_directories.clone())
-            .with_mcp(self.mcp.clone())
-            .with_yolo_mode(self.config.yolo_mode);
-
-            let impl_result = self
-                .run_implementer_phase(
-                    implementer_client.as_ref(),
-                    &mut histories.implementer,
-                    &impl_executor,
-                    &impl_msg_id,
-                    round,
-                    max_rounds,
-                    cancel,
+            let impl_result = if let Some(client) = implementer_client.as_ref() {
+                let impl_executor = ToolExecutor::new(
+                    self.session_id.clone(),
+                    self.cwd.clone(),
+                    self.bridge.clone(),
+                    self.permissions.clone(),
+                    ToolAccessMode::Implementer,
                 )
-                .await?;
+                .with_additional_roots(self.additional_directories.clone())
+                .with_mcp(self.mcp.clone())
+                .with_yolo_mode(self.config.yolo_mode);
 
-            all_recorded_edits.extend(impl_executor.take_recorded_edits().await);
+                let res = self
+                    .run_implementer_phase(
+                        client.as_ref(),
+                        &mut histories.implementer,
+                        &impl_executor,
+                        &impl_msg_id,
+                        round,
+                        round_limit,
+                        cancel,
+                    )
+                    .await?;
+                all_recorded_edits.extend(impl_executor.take_recorded_edits().await);
+                res
+            } else {
+                let (res, child_edits) = self
+                    .run_implementer_via_child_acp(
+                        &child_pool,
+                        &current_impl_prompt,
+                        histories,
+                        &impl_msg_id,
+                        round,
+                        round_limit,
+                        cancel,
+                    )
+                    .await?;
+                all_recorded_edits.extend(child_edits);
+                res
+            };
 
             match impl_result.stop_reason {
                 PhaseStop::Cancelled => return Ok(cancelled_outcome(round_records)),
@@ -316,32 +377,17 @@ impl DualModelOrchestrator {
             }
 
             // Step 4: Reviewer Phase (Model B - strictly read-only)
-            self.emit_plan(&PlanStage::Review(round), max_rounds).await;
+            self.emit_plan(&PlanStage::Review(round), round_limit).await;
             let rev_msg_id = MessageId::new(format!("rev-r{round}-{}", Uuid::new_v4()));
             self.emit_message_chunk(
                 &rev_msg_id,
-                format!(
-                    "\n\n### [Round {round}/{max_rounds} - Reviewer: {}]\n\n",
-                    self.config.reviewer.model
-                ),
+                format!("\n\n### [{round_label} - Reviewer: {rev_label}]\n\n"),
             )
             .await;
 
-            let rev_executor = ToolExecutor::new(
-                self.session_id.clone(),
-                self.cwd.clone(),
-                self.bridge.clone(),
-                self.permissions.clone(),
-                ToolAccessMode::Reviewer {
-                    can_run_tests: self.config.reviewer_can_run_tests,
-                },
-            )
-            .with_additional_roots(self.additional_directories.clone())
-            .with_yolo_mode(self.config.yolo_mode);
-
             let reviewer_prompt = build_reviewer_round_prompt(
                 round,
-                max_rounds,
+                round_limit,
                 &user_goal,
                 &ground_truth,
                 &impl_result.text,
@@ -349,18 +395,41 @@ impl DualModelOrchestrator {
                 &round_records,
             );
             histories.reviewer.push(LlmMessage::User {
-                text: reviewer_prompt,
+                text: reviewer_prompt.clone(),
             });
 
-            let rev_result = self
-                .run_reviewer_phase(
-                    reviewer_client.as_ref(),
+            let rev_result = if let Some(client) = reviewer_client.as_ref() {
+                let rev_executor = ToolExecutor::new(
+                    self.session_id.clone(),
+                    self.cwd.clone(),
+                    self.bridge.clone(),
+                    self.permissions.clone(),
+                    ToolAccessMode::Reviewer {
+                        can_run_tests: self.config.reviewer_can_run_tests,
+                    },
+                )
+                .with_additional_roots(self.additional_directories.clone())
+                .with_yolo_mode(self.config.yolo_mode);
+
+                self.run_reviewer_phase(
+                    client.as_ref(),
                     &mut histories.reviewer,
                     &rev_executor,
                     &rev_msg_id,
                     cancel,
                 )
-                .await?;
+                .await?
+            } else {
+                self.run_reviewer_via_child_acp(
+                    &child_pool,
+                    &reviewer_prompt,
+                    histories,
+                    &rev_msg_id,
+                    round,
+                    cancel,
+                )
+                .await?
+            };
 
             match rev_result.stop_reason {
                 PhaseStop::Cancelled => return Ok(cancelled_outcome(round_records)),
@@ -405,47 +474,67 @@ impl DualModelOrchestrator {
                 review: report.clone(),
                 changed_files: ground_truth.changed_files.clone(),
             });
+            self.checkpoint_histories(histories);
 
             // Step 5: Termination Check
             if report.verdict == ReviewVerdict::Approved && !impl_flagged_blocker {
-                self.emit_plan(&PlanStage::Finalize, max_rounds).await;
-                let final_id = MessageId::new(format!("final-{}", Uuid::new_v4()));
+                if round_limit.stops_on_approval() {
+                    self.emit_plan(&PlanStage::Finalize, round_limit).await;
+                    let final_id = MessageId::new(format!("final-{}", Uuid::new_v4()));
+                    self.emit_message_chunk(
+                        &final_id,
+                        format_final_approved_summary(
+                            &impl_label,
+                            &rev_label,
+                            &round_records,
+                            &ground_truth,
+                        ),
+                    )
+                    .await;
+                    self.emit_plan(&PlanStage::Done, round_limit).await;
+
+                    return Ok(OrchestratorOutcome {
+                        stop_reason: StopReason::EndTurn,
+                        rounds_completed: round_records.len(),
+                        final_verdict: Some(ReviewVerdict::Approved),
+                        max_rounds_reached: false,
+                        round_records,
+                    });
+                }
+
+                // Continuous mode: keep iterating even after approval until manually cancelled.
                 self.emit_message_chunk(
-                    &final_id,
-                    format_final_approved_summary(
-                        &self.config.implementer.model,
-                        &self.config.reviewer.model,
-                        &round_records,
-                        &ground_truth,
+                    &rev_msg_id,
+                    format!(
+                        "\n*(Round {round} approved — Continuous mode is active; continuing to Round {} until manually stopped.)*\n",
+                        round + 1
                     ),
                 )
                 .await;
-                self.emit_plan(&PlanStage::Done, max_rounds).await;
-
-                return Ok(OrchestratorOutcome {
-                    stop_reason: StopReason::EndTurn,
-                    rounds_completed: round_records.len(),
-                    final_verdict: Some(ReviewVerdict::Approved),
-                    max_rounds_reached: false,
-                    round_records,
-                });
+                let cont_msg = build_continuous_followup_message(round, &report);
+                current_impl_prompt = cont_msg.clone();
+                histories.implementer.push(LlmMessage::User { text: cont_msg });
+                continue;
             }
 
-            if round >= max_rounds {
-                self.emit_plan(&PlanStage::Finalize, max_rounds).await;
+            if let ReviewRoundLimit::Finite(max_rounds) = round_limit
+                && round >= max_rounds.max(1)
+            {
+                let effective_max = max_rounds.max(1);
+                self.emit_plan(&PlanStage::Finalize, round_limit).await;
                 let final_id = MessageId::new(format!("final-{}", Uuid::new_v4()));
                 self.emit_message_chunk(
                     &final_id,
                     format_max_rounds_summary(
-                        &self.config.implementer.model,
-                        &self.config.reviewer.model,
-                        max_rounds,
+                        &impl_label,
+                        &rev_label,
+                        effective_max,
                         &round_records,
                         &ground_truth,
                     ),
                 )
                 .await;
-                self.emit_plan(&PlanStage::Done, max_rounds).await;
+                self.emit_plan(&PlanStage::Done, round_limit).await;
 
                 return Ok(OrchestratorOutcome {
                     stop_reason: StopReason::EndTurn,
@@ -458,16 +547,286 @@ impl DualModelOrchestrator {
 
             // Prepare feedback message for Model A's next revision round.
             let feedback = build_implementer_feedback_message(round, &report, impl_flagged_blocker);
+            current_impl_prompt = feedback.clone();
             histories.implementer.push(LlmMessage::User { text: feedback });
         }
 
-        // Unreachable because `round >= max_rounds` returns inside the loop, but kept for safety.
-        Ok(OrchestratorOutcome {
-            stop_reason: StopReason::EndTurn,
-            rounds_completed: round_records.len(),
-            final_verdict: round_records.last().map(|r| r.review.verdict),
-            max_rounds_reached: true,
-            round_records,
+        // Unreachable because the loop is unbounded and exits explicitly on completion or cancel.
+        Ok(cancelled_outcome(round_records))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_implementer_via_child_acp(
+        &self,
+        child_pool: &ChildSessionPool,
+        round_prompt: &str,
+        histories: &mut ConversationHistories,
+        msg_id: &MessageId,
+        round: usize,
+        round_limit: ReviewRoundLimit,
+        cancel: &CancellationToken,
+    ) -> Result<(ImplementerPhaseOutput, Vec<RecordedFileEdit>), OrchestratorError> {
+        let (child, is_fresh) = match child_pool
+            .get_or_connect(ChildConnectParams {
+                role: ChildRole::Implementer,
+                endpoint: self.config.implementer.clone(),
+                outer_session_id: self.session_id.clone(),
+                cwd: self.cwd.clone(),
+                additional_directories: self.additional_directories.clone(),
+                bridge: self.bridge.clone(),
+                yolo_mode: self.config.yolo_mode,
+                reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+                resume_session_id: histories.child_implementer_session_id.clone(),
+                status_msg_id: Some(msg_id.clone()),
+                cancel: cancel.clone(),
+            })
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) if cancel.is_cancelled() => {
+                return Ok((
+                    ImplementerPhaseOutput {
+                        text: String::new(),
+                        command_records: Vec::new(),
+                        stop_reason: PhaseStop::Cancelled,
+                    },
+                    Vec::new(),
+                ));
+            }
+            Err(err) => return Err(OrchestratorError::Other(err)),
+        };
+
+        histories.child_implementer_session_id = Some(child.child_session_id().to_string());
+
+        let prompt_text = if is_fresh {
+            let sys = build_implementer_system_prompt(
+                &self.cwd,
+                &self.additional_directories,
+                round,
+                round_limit,
+            );
+            let prior = summarize_prior_history(&histories.implementer, 1);
+            if prior.is_empty() {
+                format!("{sys}\n\n---\n\n{round_prompt}")
+            } else {
+                format!("{sys}\n\nPrior conversation context:\n{prior}\n\n---\n\n{round_prompt}")
+            }
+        } else {
+            round_prompt.to_string()
+        };
+
+        let thought_msg_id = MessageId::new(format!("impl-thought-r{round}-{}", Uuid::new_v4()));
+        let turn_ctx = ChildTurnContext {
+            outer_session_id: self.session_id.clone(),
+            bridge: self.bridge.clone(),
+            msg_id: msg_id.clone(),
+            thought_msg_id,
+            tool_prefix: format!("r{round}-impl"),
+            yolo_mode: self.config.yolo_mode,
+            reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+            cancel: cancel.clone(),
+        };
+
+        let output = match child
+            .prompt(vec![ContentBlock::from(prompt_text)], turn_ctx)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                if !child.is_alive() {
+                    child_pool.invalidate(ChildRole::Implementer).await;
+                }
+                return Err(OrchestratorError::Other(err));
+            }
+        };
+
+        if !child.is_alive() {
+            child_pool.invalidate(ChildRole::Implementer).await;
+        }
+
+        if !output.text.trim().is_empty() {
+            histories.implementer.push(LlmMessage::Assistant {
+                text: output.text.clone(),
+                thought: None,
+                tool_calls: Vec::new(),
+            });
+        }
+
+        Ok((
+            ImplementerPhaseOutput {
+                text: output.text,
+                command_records: output.command_records,
+                stop_reason: map_acp_stop_reason(output.stop_reason),
+            },
+            output.recorded_edits,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_reviewer_via_child_acp(
+        &self,
+        child_pool: &ChildSessionPool,
+        round_prompt: &str,
+        histories: &mut ConversationHistories,
+        msg_id: &MessageId,
+        round: usize,
+        cancel: &CancellationToken,
+    ) -> Result<ReviewerPhaseOutput, OrchestratorError> {
+        let (child, is_fresh) = match child_pool
+            .get_or_connect(ChildConnectParams {
+                role: ChildRole::Reviewer,
+                endpoint: self.config.reviewer.clone(),
+                outer_session_id: self.session_id.clone(),
+                cwd: self.cwd.clone(),
+                additional_directories: self.additional_directories.clone(),
+                bridge: self.bridge.clone(),
+                yolo_mode: self.config.yolo_mode,
+                reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+                resume_session_id: histories.child_reviewer_session_id.clone(),
+                status_msg_id: Some(msg_id.clone()),
+                cancel: cancel.clone(),
+            })
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) if cancel.is_cancelled() => return Ok(ReviewerPhaseOutput::cancelled()),
+            Err(err) => return Err(OrchestratorError::Other(err)),
+        };
+
+        histories.child_reviewer_session_id = Some(child.child_session_id().to_string());
+
+        let json_instructions = build_child_acp_reviewer_json_instructions();
+        let prompt_text = if is_fresh {
+            let sys = build_reviewer_system_prompt(
+                &self.cwd,
+                &self.additional_directories,
+                self.config.reviewer_can_run_tests,
+            );
+            format!("{sys}\n\n---\n\n{round_prompt}\n\n{json_instructions}")
+        } else {
+            format!("{round_prompt}\n\n{json_instructions}")
+        };
+
+        let thought_msg_id = MessageId::new(format!("rev-thought-r{round}-{}", Uuid::new_v4()));
+        let turn_ctx = ChildTurnContext {
+            outer_session_id: self.session_id.clone(),
+            bridge: self.bridge.clone(),
+            msg_id: msg_id.clone(),
+            thought_msg_id: thought_msg_id.clone(),
+            tool_prefix: format!("r{round}-rev"),
+            yolo_mode: self.config.yolo_mode,
+            reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+            cancel: cancel.clone(),
+        };
+
+        let output = match child
+            .prompt(vec![ContentBlock::from(prompt_text)], turn_ctx)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                if !child.is_alive() {
+                    child_pool.invalidate(ChildRole::Reviewer).await;
+                }
+                return Err(OrchestratorError::Other(err));
+            }
+        };
+
+        if !child.is_alive() {
+            child_pool.invalidate(ChildRole::Reviewer).await;
+        }
+
+        let stop = map_acp_stop_reason(output.stop_reason);
+        if !matches!(stop, PhaseStop::Completed) {
+            return Ok(ReviewerPhaseOutput {
+                report: fallback_error_report("Reviewer phase stopped early"),
+                stop_reason: stop,
+            });
+        }
+
+        if let Some(report) = try_parse_review_json(&output.text) {
+            histories.reviewer.push(LlmMessage::Assistant {
+                text: output.text,
+                thought: None,
+                tool_calls: Vec::new(),
+            });
+            return Ok(ReviewerPhaseOutput {
+                report,
+                stop_reason: PhaseStop::Completed,
+            });
+        }
+
+        // One concise retry if the child Reviewer omitted the fenced JSON verdict block.
+        if !cancel.is_cancelled() && child.is_alive() {
+            let retry_prompt = "Your previous response did not contain a valid JSON verdict block. \
+Reply ONLY with a single fenced ```json block matching:\n\
+```json\n\
+{\n\
+  \"verdict\": \"APPROVED\" | \"CHANGES_REQUESTED\",\n\
+  \"summary\": \"concise review rationale\",\n\
+  \"blocking_issues\": [{\"file\": \"path\", \"line\": 1, \"severity\": \"high\", \"description\": \"...\", \"suggested_fix\": \"...\"}],\n\
+  \"non_blocking_notes\": [\"...\"]\n\
+}\n\
+```";
+            let retry_ctx = ChildTurnContext {
+                outer_session_id: self.session_id.clone(),
+                bridge: self.bridge.clone(),
+                msg_id: msg_id.clone(),
+                thought_msg_id,
+                tool_prefix: format!("r{round}-rev-retry"),
+                yolo_mode: self.config.yolo_mode,
+                reviewer_can_run_tests: self.config.reviewer_can_run_tests,
+                cancel: cancel.clone(),
+            };
+            if let Ok(retry_out) = child
+                .prompt(vec![ContentBlock::from(retry_prompt)], retry_ctx)
+                .await
+                && let Some(report) = try_parse_review_json(&retry_out.text)
+            {
+                histories.reviewer.push(LlmMessage::Assistant {
+                    text: format!("{}\n\n{}", output.text, retry_out.text),
+                    thought: None,
+                    tool_calls: Vec::new(),
+                });
+                return Ok(ReviewerPhaseOutput {
+                    report,
+                    stop_reason: PhaseStop::Completed,
+                });
+            }
+        }
+
+        // Safe fallback: never falsely approve if the structured verdict could not be parsed.
+        let fallback_desc = if output.text.trim().is_empty() {
+            "Child Reviewer returned an empty response without a structured JSON verdict."
+                .to_string()
+        } else {
+            format!(
+                "Child Reviewer did not emit a valid JSON verdict block; treating review prose as changes requested: {}",
+                output.text.chars().take(600).collect::<String>()
+            )
+        };
+        histories.reviewer.push(LlmMessage::Assistant {
+            text: output.text,
+            thought: None,
+            tool_calls: Vec::new(),
+        });
+        Ok(ReviewerPhaseOutput {
+            report: ReviewReport {
+                verdict: ReviewVerdict::ChangesRequested,
+                blocking_issues: vec![BlockingIssue {
+                    file: "review".to_string(),
+                    line: None,
+                    severity: "medium".to_string(),
+                    description: fallback_desc,
+                    suggested_fix: Some(
+                        "Address the Reviewer's comments or confirm no issues remain.".to_string(),
+                    ),
+                }],
+                non_blocking_notes: Vec::new(),
+                summary: "Reviewer did not emit structured JSON; requesting confirmation/fixes."
+                    .to_string(),
+            },
+            stop_reason: PhaseStop::Completed,
         })
     }
 
@@ -479,14 +838,14 @@ impl DualModelOrchestrator {
         executor: &ToolExecutor,
         msg_id: &MessageId,
         round: usize,
-        max_rounds: usize,
+        round_limit: ReviewRoundLimit,
         cancel: &CancellationToken,
     ) -> Result<ImplementerPhaseOutput, OrchestratorError> {
         let system_prompt = build_implementer_system_prompt(
             &self.cwd,
             &self.additional_directories,
             round,
-            max_rounds,
+            round_limit,
         );
         let mut tools = implementer_tool_definitions();
         if let Some(mcp) = &self.mcp {
@@ -863,57 +1222,69 @@ impl DualModelOrchestrator {
             .await;
     }
 
-    async fn emit_plan(&self, stage: &PlanStage, max_rounds: usize) {
+    async fn emit_plan(&self, stage: &PlanStage, round_limit: ReviewRoundLimit) {
         use PlanEntryPriority::{High, Low, Medium};
         use PlanEntryStatus::{Completed, InProgress, Pending};
 
         let entries = match stage {
-            PlanStage::Implement(r) => vec![
-                PlanEntry::new(
-                    format!("Implement changes (Round {r}/{max_rounds} - {})", self.config.implementer.model),
-                    High,
-                    InProgress,
-                ),
-                PlanEntry::new(
-                    format!("Review implementation ({})", self.config.reviewer.model),
-                    High,
-                    Pending,
-                ),
-                PlanEntry::new("Revise from review feedback if needed", Medium, Pending),
-                PlanEntry::new("Finalize and summarize results", Low, Pending),
-            ],
-            PlanStage::Review(r) => vec![
-                PlanEntry::new(
-                    format!("Implement changes (Round {r}/{max_rounds} - {})", self.config.implementer.model),
-                    High,
-                    Completed,
-                ),
-                PlanEntry::new(
-                    format!("Review implementation (Round {r}/{max_rounds} - {})", self.config.reviewer.model),
-                    High,
-                    InProgress,
-                ),
-                PlanEntry::new("Revise from review feedback if needed", Medium, Pending),
-                PlanEntry::new("Finalize and summarize results", Low, Pending),
-            ],
-            PlanStage::Revise(r) => vec![
-                PlanEntry::new(
-                    format!("Initial implementation ({})", self.config.implementer.model),
-                    High,
-                    Completed,
-                ),
-                PlanEntry::new(
-                    format!("Review implementation (Round {r}/{max_rounds} - {})", self.config.reviewer.model),
-                    High,
-                    Pending,
-                ),
-                PlanEntry::new(
-                    format!("Revise from review feedback (Round {r}/{max_rounds} - {})", self.config.implementer.model),
-                    Medium,
-                    InProgress,
-                ),
-                PlanEntry::new("Finalize and summarize results", Low, Pending),
-            ],
+            PlanStage::Implement(r) => {
+                let lbl = round_limit.format_round_label(*r);
+                vec![
+                    PlanEntry::new(
+                        format!("Implement changes ({lbl} - {})", self.config.implementer.model),
+                        High,
+                        InProgress,
+                    ),
+                    PlanEntry::new(
+                        format!("Review implementation ({})", self.config.reviewer.model),
+                        High,
+                        Pending,
+                    ),
+                    PlanEntry::new("Revise from review feedback if needed", Medium, Pending),
+                    PlanEntry::new("Finalize and summarize results", Low, Pending),
+                ]
+            }
+            PlanStage::Review(r) => {
+                let lbl = round_limit.format_round_label(*r);
+                vec![
+                    PlanEntry::new(
+                        format!("Implement changes ({lbl} - {})", self.config.implementer.model),
+                        High,
+                        Completed,
+                    ),
+                    PlanEntry::new(
+                        format!("Review implementation ({lbl} - {})", self.config.reviewer.model),
+                        High,
+                        InProgress,
+                    ),
+                    PlanEntry::new("Revise from review feedback if needed", Medium, Pending),
+                    PlanEntry::new("Finalize and summarize results", Low, Pending),
+                ]
+            }
+            PlanStage::Revise(r) => {
+                let lbl = round_limit.format_round_label(*r);
+                vec![
+                    PlanEntry::new(
+                        format!("Initial implementation ({})", self.config.implementer.model),
+                        High,
+                        Completed,
+                    ),
+                    PlanEntry::new(
+                        format!("Review implementation ({lbl} - {})", self.config.reviewer.model),
+                        High,
+                        Pending,
+                    ),
+                    PlanEntry::new(
+                        format!(
+                            "Revise from review feedback ({lbl} - {})",
+                            self.config.implementer.model
+                        ),
+                        Medium,
+                        InProgress,
+                    ),
+                    PlanEntry::new("Finalize and summarize results", Low, Pending),
+                ]
+            }
             PlanStage::Finalize => vec![
                 PlanEntry::new("Implement changes", High, Completed),
                 PlanEntry::new("Review implementation", High, Completed),
@@ -930,7 +1301,7 @@ impl DualModelOrchestrator {
 
         let update = if self.bridge.client_capabilities().plan.is_some() {
             SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
-                "dual-loop",
+                "pingpong-loop",
                 entries,
             )))
         } else {
@@ -1131,13 +1502,18 @@ fn build_implementer_system_prompt(
     cwd: &Path,
     additional_roots: &[PathBuf],
     round: usize,
-    max_rounds: usize,
+    round_limit: ReviewRoundLimit,
 ) -> String {
     let roots_desc = format_workspace_roots(cwd, additional_roots);
+    let round_desc = match round_limit {
+        ReviewRoundLimit::Finite(max) => format!("{round} of {}", max.max(1)),
+        ReviewRoundLimit::Unlimited => format!("{round} (no round limit — runs until Reviewer approves or user stops)"),
+        ReviewRoundLimit::Continuous => format!("{round} (continuous mode — keeps iterating until user stops)"),
+    };
     format!(
         "You are the Implementer model inside a deterministic dual-model coding agent.\n\
 {roots_desc}\n\
-Current review round: {round} of {max_rounds}.\n\n\
+Current review round: {round_desc}.\n\n\
 Your responsibilities:\n\
 1. Inspect the workspace using your tools and fulfill the user's request cleanly and accurately. Batch independent reads/searches in parallel when helpful and avoid redundant re-reads.\n\
 2. Apply minimal, well-structured edits directly to workspace files (or draft a complete technical proposal if the task asks for a plan/proposal rather than file edits).\n\
@@ -1177,15 +1553,20 @@ Your responsibilities:\n\
 
 fn build_reviewer_round_prompt(
     round: usize,
-    max_rounds: usize,
+    round_limit: ReviewRoundLimit,
     user_goal: &str,
     diff: &GroundTruthDiff,
     implementer_text: &str,
     command_records: &[CommandExecutionRecord],
     prior_rounds: &[RoundRecord],
 ) -> String {
+    let heading = match round_limit {
+        ReviewRoundLimit::Finite(max) => format!("Review Round {round} of {}", max.max(1)),
+        ReviewRoundLimit::Unlimited => format!("Review Round {round} (Unlimited)"),
+        ReviewRoundLimit::Continuous => format!("Review Round {round} (Continuous)"),
+    };
     let mut out = format!(
-        "## Review Round {round} of {max_rounds}\n\n\
+        "## {heading}\n\n\
 ### Original User Task\n{user_goal}\n\n\
 ### Ground-Truth Workspace Diff\n{}\n\n",
         diff.format_for_reviewer()
@@ -1231,6 +1612,24 @@ fn build_reviewer_round_prompt(
     }
 
     out.push_str("Inspect the codebase as needed, then call `submit_review` with your structured verdict.");
+    out
+}
+
+fn build_continuous_followup_message(round: usize, report: &ReviewReport) -> String {
+    let mut out = format!(
+        "Round {round} was APPROVED by the Reviewer ({}), and Continuous ping-pong mode is active.\n\n",
+        report.summary.trim()
+    );
+    if !report.non_blocking_notes.is_empty() {
+        out.push_str("Non-blocking notes from the Reviewer you may address next:\n");
+        for (idx, note) in report.non_blocking_notes.iter().enumerate() {
+            out.push_str(&format!("{}. {note}\n", idx + 1));
+        }
+        out.push('\n');
+    }
+    out.push_str(
+        "Continue advancing or hardening the work for the original task (address non-blocking notes, check for deeper edge cases, add tests, or move to the next sub-task), verify your changes, and summarize your next iteration.",
+    );
     out
 }
 
@@ -1399,6 +1798,65 @@ The Implementer (`{impl_model}`) and Reviewer (`{rev_model}`) did not reach unan
     out
 }
 
+fn map_acp_stop_reason(reason: StopReason) -> PhaseStop {
+    match reason {
+        StopReason::EndTurn => PhaseStop::Completed,
+        StopReason::Cancelled => PhaseStop::Cancelled,
+        StopReason::MaxTokens => PhaseStop::MaxTokens,
+        StopReason::MaxTurnRequests => PhaseStop::MaxToolSteps,
+        StopReason::Refusal => PhaseStop::Refusal,
+        _ => PhaseStop::Completed,
+    }
+}
+
+fn summarize_prior_history(messages: &[LlmMessage], skip_trailing: usize) -> String {
+    let take_len = messages.len().saturating_sub(skip_trailing);
+    if take_len == 0 {
+        return String::new();
+    }
+    let start = take_len.saturating_sub(6);
+    let mut out = String::new();
+    for msg in &messages[start..take_len] {
+        match msg {
+            LlmMessage::User { text } => {
+                let snippet: String = text.chars().take(600).collect();
+                out.push_str(&format!("- User/Feedback: {snippet}\n"));
+            }
+            LlmMessage::Assistant { text, .. } if !text.trim().is_empty() => {
+                let snippet: String = text.chars().take(600).collect();
+                out.push_str(&format!("- Previous summary: {snippet}\n"));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn build_child_acp_reviewer_json_instructions() -> &'static str {
+    "IMPORTANT — REQUIRED STRUCTURED VERDICT OUTPUT:\n\
+You are acting as the strictly read-only Reviewer in an automated dual-model review loop. \
+Do NOT edit, write, or create files. Inspect the diff and repository as needed, then end your \
+response with a fenced ```json block matching this exact schema:\n\
+```json\n\
+{\n\
+  \"verdict\": \"APPROVED\" or \"CHANGES_REQUESTED\",\n\
+  \"summary\": \"concise review rationale\",\n\
+  \"blocking_issues\": [\n\
+    {\n\
+      \"file\": \"relative/path/to/file\",\n\
+      \"line\": 42,\n\
+      \"severity\": \"high\",\n\
+      \"description\": \"concrete defect or unmet requirement\",\n\
+      \"suggested_fix\": \"actionable fix\"\n\
+    }\n\
+  ],\n\
+  \"non_blocking_notes\": [\"optional suggestion that should not block approval\"]\n\
+}\n\
+```\n\
+Use \"APPROVED\" with an empty \"blocking_issues\" array ONLY when all requirements are met and \
+there are no correctness, security, or edge-case bugs."
+}
+
 fn try_parse_review_json(raw: &str) -> Option<ReviewReport> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1407,12 +1865,71 @@ fn try_parse_review_json(raw: &str) -> Option<ReviewReport> {
     if let Ok(parsed) = serde_json::from_str::<ReviewReport>(trimmed) {
         return Some(parsed);
     }
-    // Extract fenced ```json ... ``` block if present
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end > start {
-        serde_json::from_str::<ReviewReport>(&trimmed[start..=end]).ok()
-    } else {
-        None
+
+    // Scan fenced code blocks from LAST to FIRST so prose containing braces doesn't interfere.
+    let mut fenced_blocks: Vec<&str> = Vec::new();
+    let mut search_pos = 0usize;
+    while let Some(open_rel) = trimmed[search_pos..].find("```") {
+        let open = search_pos + open_rel;
+        let after_ticks = open + 3;
+        let body_start = match trimmed[after_ticks..].find('\n') {
+            Some(nl) => after_ticks + nl + 1,
+            None => break,
+        };
+        let Some(close_rel) = trimmed[body_start..].find("```") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        fenced_blocks.push(trimmed[body_start..body_end].trim());
+        search_pos = body_end + 3;
     }
+    for block in fenced_blocks.into_iter().rev() {
+        if let Ok(parsed) = serde_json::from_str::<ReviewReport>(block) {
+            return Some(parsed);
+        }
+    }
+
+    // Fallback: scan balanced `{ ... }` objects from last to first.
+    let bytes = trimmed.as_bytes();
+    let mut end_idx = bytes.len();
+    while let Some(close) = trimmed[..end_idx].rfind('}') {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut i = close;
+        loop {
+            let b = bytes[i];
+            if b == b'"' {
+                // Count preceding backslashes to distinguish escaped quotes.
+                let mut bs = 0usize;
+                let mut k = i;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs.is_multiple_of(2) {
+                    in_string = !in_string;
+                }
+            } else if !in_string {
+                if b == b'}' {
+                    depth += 1;
+                } else if b == b'{' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Ok(parsed) = serde_json::from_str::<ReviewReport>(&trimmed[i..=close])
+                        {
+                            return Some(parsed);
+                        }
+                        break;
+                    }
+                }
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        end_idx = close;
+    }
+
+    None
 }

@@ -64,7 +64,7 @@ impl StdioMcpConnection {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
                     "clientInfo": {
-                        "name": "dual-acp",
+                        "name": "pingpong-acp",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 }),

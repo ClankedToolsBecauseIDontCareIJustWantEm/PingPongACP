@@ -15,14 +15,14 @@ use agent_client_protocol::v1::schema::{
     WriteTextFileResponse,
 };
 use async_trait::async_trait;
-use dual_acp::acp_bridge::AcpClientBridge;
-use dual_acp::config::{AgentConfig, ModelEndpointConfig, ProviderKind};
-use dual_acp::llm::{
+use pingpong_acp::acp_bridge::AcpClientBridge;
+use pingpong_acp::config::{AgentConfig, ModelEndpointConfig, ProviderKind, ReviewRoundLimit};
+use pingpong_acp::llm::{
     LlmClient, LlmClientFactory, LlmError, LlmRequest, LlmResponse, LlmStopReason, LlmStreamEvent,
     ToolCallRequest, ToolChoice,
 };
-use dual_acp::orchestrator::{ConversationHistories, DualModelOrchestrator, ReviewVerdict};
-use dual_acp::tools::{PermissionPolicy, resolve_workspace_path, resolve_workspace_path_with_roots};
+use pingpong_acp::orchestrator::{ConversationHistories, DualModelOrchestrator, ReviewVerdict};
+use pingpong_acp::tools::{PermissionPolicy, resolve_workspace_path, resolve_workspace_path_with_roots};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -294,7 +294,7 @@ fn test_config(max_rounds: usize) -> AgentConfig {
     cfg.implementer.provider = ProviderKind::Mock;
     cfg.reviewer.model = "gpt-6.3-astra".to_string();
     cfg.reviewer.provider = ProviderKind::Mock;
-    cfg.max_review_rounds = max_rounds;
+    cfg.max_review_rounds = ReviewRoundLimit::Finite(max_rounds);
     cfg
 }
 
@@ -1228,6 +1228,172 @@ async fn hitting_tool_step_budget_wraps_up_and_hands_off_to_reviewer() {
         rreqs[0].tool_choice,
         ToolChoice::Specific("submit_review".to_string())
     );
+}
+
+#[tokio::test]
+async fn unlimited_mode_runs_past_four_rounds_until_approved() {
+    let dir = TempDir::new().unwrap();
+    let bridge = MockAcpBridge::new(ClientCapabilities::new(), vec![]);
+
+    let impl_actions: Vec<ScriptAction> = (1..=6)
+        .map(|r| respond_text(&format!("Implementer pass {r}.")))
+        .collect();
+    let mut rev_actions: Vec<ScriptAction> = (1..=5)
+        .map(|r| {
+            respond_tools(vec![tool_call(
+                &format!("rev-{r}"),
+                "submit_review",
+                json!({
+                    "verdict": "CHANGES_REQUESTED",
+                    "blocking_issues": [{
+                        "file": "proposal",
+                        "severity": "medium",
+                        "description": format!("Fix item from round {r}")
+                    }],
+                    "non_blocking_notes": [],
+                    "summary": format!("Needs revision round {r}.")
+                }),
+            )])
+        })
+        .collect();
+    rev_actions.push(respond_tools(vec![tool_call(
+        "rev-6",
+        "submit_review",
+        json!({
+            "verdict": "APPROVED",
+            "blocking_issues": [],
+            "non_blocking_notes": [],
+            "summary": "Approved on round 6."
+        }),
+    )]));
+
+    let (impl_client, _) = ScriptedClient::new(impl_actions);
+    let (rev_client, _) = ScriptedClient::new(rev_actions);
+
+    let factory = Arc::new(DualMockFactory {
+        implementer_model: "gemini-4-neon".to_string(),
+        implementer: impl_client,
+        reviewer: rev_client,
+    });
+
+    let mut cfg = test_config(4);
+    cfg.max_review_rounds = ReviewRoundLimit::Unlimited;
+
+    let orch = DualModelOrchestrator::new(
+        SessionId::new("sess-unlimited"),
+        dir.path().to_path_buf(),
+        cfg,
+        bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory,
+    );
+
+    let mut histories = ConversationHistories::default();
+    let cancel = CancellationToken::new();
+    let outcome = orch
+        .run_turn(
+            &[ContentBlock::from("Long iterative workflow")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.rounds_completed, 6);
+    assert_eq!(outcome.final_verdict, Some(ReviewVerdict::Approved));
+    assert!(!outcome.max_rounds_reached);
+
+    let transcript = bridge.full_message_text().await;
+    assert!(transcript.contains("[Round 6 - Implementer: gemini-4-neon]"));
+    assert!(!transcript.contains("[Round 6/"));
+}
+
+#[tokio::test]
+async fn continuous_mode_keeps_ping_ponging_past_approval_until_cancelled() {
+    let dir = TempDir::new().unwrap();
+    let bridge = MockAcpBridge::new(ClientCapabilities::new(), vec![]);
+    let round3_started = Arc::new(Notify::new());
+
+    // Rounds 1 and 2 get APPROVED, yet continuous mode keeps going into Round 3 where user cancels.
+    let (impl_client, _) = ScriptedClient::with_notify(
+        vec![
+            respond_text("Round 1 work."),
+            respond_text("Round 2 polish."),
+            ScriptAction::WaitUntilCancelled,
+        ],
+        round3_started.clone(),
+    );
+    let (rev_client, _) = ScriptedClient::new(vec![
+        respond_tools(vec![tool_call(
+            "r1",
+            "submit_review",
+            json!({
+                "verdict": "APPROVED",
+                "blocking_issues": [],
+                "non_blocking_notes": ["Could add extra benchmark"],
+                "summary": "Round 1 looks good."
+            }),
+        )]),
+        respond_tools(vec![tool_call(
+            "r2",
+            "submit_review",
+            json!({
+                "verdict": "APPROVED",
+                "blocking_issues": [],
+                "non_blocking_notes": [],
+                "summary": "Round 2 looks good too."
+            }),
+        )]),
+    ]);
+
+    let factory = Arc::new(DualMockFactory {
+        implementer_model: "gemini-4-neon".to_string(),
+        implementer: impl_client,
+        reviewer: rev_client,
+    });
+
+    let mut cfg = test_config(4);
+    cfg.max_review_rounds = ReviewRoundLimit::Continuous;
+
+    let orch = DualModelOrchestrator::new(
+        SessionId::new("sess-continuous"),
+        dir.path().to_path_buf(),
+        cfg,
+        bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory,
+    );
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        // Wait for 3 implementer calls (Round 1, Round 2, then Round 3 WaitUntilCancelled)
+        for _ in 0..3 {
+            round3_started.notified().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+    });
+
+    let mut histories = ConversationHistories::default();
+    let outcome = orch
+        .run_turn(
+            &[ContentBlock::from("Continuous optimization loop")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(outcome.rounds_completed, 2);
+    assert!(!outcome.max_rounds_reached);
+
+    let transcript = bridge.full_message_text().await;
+    assert!(transcript.contains("[Round 1 (Continuous) - Implementer: gemini-4-neon]"));
+    assert!(transcript.contains("Continuous mode is active; continuing to Round 2"));
+    assert!(transcript.contains("[Round 3 (Continuous) - Implementer: gemini-4-neon]"));
 }
 
 #[test]

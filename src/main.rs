@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use agent_client_protocol::Stdio;
-use dual_acp::config::AgentConfig;
-use dual_acp::llm::DefaultLlmClientFactory;
-use dual_acp::server::build_acp_agent;
+use pingpong_acp::config::AgentConfig;
+use pingpong_acp::llm::DefaultLlmClientFactory;
+use pingpong_acp::server::build_acp_agent;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -25,10 +25,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         implementer_provider = config.implementer.provider.as_str(),
         reviewer_model = %config.reviewer.model,
         reviewer_provider = config.reviewer.provider.as_str(),
-        max_review_rounds = config.max_review_rounds,
+        max_review_rounds = %config.max_review_rounds,
         reviewer_can_run_tests = config.reviewer_can_run_tests,
         yolo_mode = config.yolo_mode,
-        "Starting dual-acp server on stdio"
+        sessions_dir = %config.sessions_dir.display(),
+        "Starting pingpong-acp server on stdio"
     );
 
     let llm_factory = Arc::new(DefaultLlmClientFactory::new(config.mock_scenario.clone()));

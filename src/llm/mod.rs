@@ -68,6 +68,8 @@ pub enum LlmError {
     Api { status: u16, body: String },
     #[error("failed to parse provider response: {0}")]
     Parse(String),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// JSON-schema definition of a callable tool.
@@ -249,6 +251,14 @@ impl LlmClientFactory for DefaultLlmClientFactory {
                     endpoint.resolve_base_url(),
                 )))
             }
+            ProviderKind::AntigravityAcp
+            | ProviderKind::CodexAcp
+            | ProviderKind::ClaudeAcp
+            | ProviderKind::GeminiAcp
+            | ProviderKind::Acp => Err(LlmError::Unsupported(format!(
+                "provider `{}` uses the child ACP backend rather than direct HTTP LLM calls",
+                endpoint.provider.as_str()
+            ))),
         }
     }
 }
