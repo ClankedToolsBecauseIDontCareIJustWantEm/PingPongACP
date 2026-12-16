@@ -1498,6 +1498,105 @@ async fn implementer_outputs_final_approved_deliverable_with_no_tools() {
     assert!(final_pos > header_pos);
 }
 
+#[tokio::test]
+async fn direct_mode_skips_reviewer_and_final_synthesis_while_preserving_history() {
+    let dir = TempDir::new().unwrap();
+    let bridge = MockAcpBridge::new(ClientCapabilities::new(), vec![]);
+
+    // Turn 1 (Direct mode): 1 Implementer call only; Reviewer must NOT be called at all.
+    // Turn 2 (Ping-Pong re-enabled): 1 Implementer call + 1 Reviewer approval + 1 Final synthesis.
+    let (impl_client, impl_reqs) = ScriptedClient::new(vec![
+        respond_text("Direct quick answer: x is 42."),
+        respond_text("Implemented based on our quick Q&A."),
+        respond_text("FINAL AGREED IMPLEMENTATION SUMMARY."),
+    ]);
+    let (rev_client, rev_reqs) = ScriptedClient::new(vec![respond_tools(vec![tool_call(
+        "r1",
+        "submit_review",
+        json!({
+            "verdict": "APPROVED",
+            "summary": "Looks great.",
+            "blocking_issues": [],
+            "non_blocking_notes": []
+        }),
+    )])]);
+
+    let factory = Arc::new(DualMockFactory {
+        implementer_model: "gemini-4-neon".to_string(),
+        implementer: impl_client,
+        reviewer: rev_client,
+    });
+
+    let mut histories = ConversationHistories::default();
+    let cancel = CancellationToken::new();
+
+    // ---- Turn 1: Ping-Pong disabled (Direct mode) ----
+    let mut direct_cfg = test_config(4);
+    direct_cfg.pingpong_enabled = false;
+    let direct_orch = DualModelOrchestrator::new(
+        SessionId::new("sess-direct-toggle"),
+        dir.path().to_path_buf(),
+        direct_cfg,
+        bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory.clone(),
+    );
+    let out1 = direct_orch
+        .run_turn(
+            &[ContentBlock::from("Quick question: what is x?")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out1.stop_reason, StopReason::EndTurn);
+    assert_eq!(out1.rounds_completed, 0);
+    assert_eq!(out1.final_verdict, None);
+    assert_eq!(impl_reqs.lock().await.len(), 1);
+    assert_eq!(rev_reqs.lock().await.len(), 0);
+
+    let transcript1 = bridge.full_message_text().await;
+    assert!(transcript1.contains("[Implementer: gemini-4-neon · Direct]"));
+    assert!(transcript1.contains("Direct quick answer: x is 42."));
+    assert!(!transcript1.contains("Reviewer:"));
+
+    // ---- Turn 2: Ping-Pong re-enabled on the same thread ----
+    let pingpong_orch = DualModelOrchestrator::new(
+        SessionId::new("sess-direct-toggle"),
+        dir.path().to_path_buf(),
+        test_config(4),
+        bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory,
+    );
+    let out2 = pingpong_orch
+        .run_turn(
+            &[ContentBlock::from("Now implement the fix using x=42")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out2.stop_reason, StopReason::EndTurn);
+    assert_eq!(out2.rounds_completed, 1);
+    assert_eq!(out2.final_verdict, Some(ReviewVerdict::Approved));
+    assert_eq!(rev_reqs.lock().await.len(), 1);
+
+    // Verify Turn 2 Implementer saw Turn 1's direct Q&A in its conversation history!
+    let ireqs = impl_reqs.lock().await;
+    assert_eq!(ireqs.len(), 3);
+    let turn2_has_turn1_context = ireqs[1].messages.iter().any(|m| match m {
+        LlmMessage::Assistant { text, .. } => text.contains("Direct quick answer: x is 42."),
+        _ => false,
+    });
+    assert!(
+        turn2_has_turn1_context,
+        "re-enabling Ping-Pong must keep prior Direct turn in Implementer history"
+    );
+}
+
 #[test]
 fn workspace_boundary_blocks_parent_traversal() {
     let dir = TempDir::new().unwrap();

@@ -20,9 +20,15 @@ const PERSISTED_SCHEMA_VERSION: u32 = 1;
 pub struct PersistedSessionConfig {
     pub implementer_model: String,
     pub reviewer_model: String,
+    #[serde(default = "default_true")]
+    pub pingpong_enabled: bool,
     pub max_review_rounds: ReviewRoundLimit,
     pub reviewer_can_run_tests: bool,
     pub yolo_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl PersistedSessionConfig {
@@ -30,6 +36,7 @@ impl PersistedSessionConfig {
         Self {
             implementer_model: cfg.implementer.model.clone(),
             reviewer_model: cfg.reviewer.model.clone(),
+            pingpong_enabled: cfg.pingpong_enabled,
             max_review_rounds: cfg.max_review_rounds,
             reviewer_can_run_tests: cfg.reviewer_can_run_tests,
             yolo_mode: cfg.yolo_mode,
@@ -40,6 +47,7 @@ impl PersistedSessionConfig {
         let mut cfg = base.clone();
         cfg.set_implementer_model(self.implementer_model.clone());
         cfg.set_reviewer_model(self.reviewer_model.clone());
+        cfg.pingpong_enabled = self.pingpong_enabled;
         cfg.max_review_rounds = self.max_review_rounds;
         cfg.reviewer_can_run_tests = self.reviewer_can_run_tests;
         cfg.yolo_mode = self.yolo_mode;

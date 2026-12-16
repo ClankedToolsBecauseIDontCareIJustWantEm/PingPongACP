@@ -7,7 +7,7 @@ A Rust [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) coding ag
 - **Deterministic Implementer ↔ Reviewer loop** — Model A implements changes in your workspace, `pingpong-acp` collects the real file/git diff and test output, and Model B reviews it with read-only tools until it explicitly returns `APPROVED` (or reaches the configured max rounds).
 - **API keys or provider subscriptions** — Supports direct streaming APIs (Google Gemini, OpenAI, Anthropic, and OpenAI-compatible gateways) **and** subscription-authenticated child ACP CLIs (`antigravity-acp` / `agy` for Google Antigravity, `codex-acp` for ChatGPT Plus/Pro, `claude-acp` for Claude Pro/Max, `gemini-acp` for GCP/Enterprise Gemini CLI, or any custom ACP v1 binary). You can mix and match per role.
 - **Native Zed integration** — Streams thoughts, messages, live diffs, terminal runs, checklists, permission prompts, cancellation (`session/cancel`), stdio MCP servers, and multi-root workspaces.
-- **YOLO mode & composer controls** — Toggle between interactive permission prompts and YOLO auto-approval (plus models and max rounds) right inside Zed's Agent Panel composer.
+- **YOLO mode & composer controls** — Toggle between interactive permission prompts and YOLO auto-approval, switch **Review Loop** between **Ping-Pong** and **Direct (Implementer only)** between any two prompts, and change models or max rounds right inside Zed's Agent Panel composer.
 - **Persistent chat history** — Atomically saves transcripts, tool calls/diffs, composer settings, and both models' LLM histories on disk and implements ACP `session/load`, `session/resume`, `session/list`, `session/delete`, and `session/set_title` so threads survive `pingpong-acp` restarts and appear in Zed's thread history.
 
 ## How It Works
@@ -109,6 +109,7 @@ Open Zed's Agent Panel, start a new thread, and select **PingPong ACP**.
 | `REVIEWER_ACP_COMMAND` | *(preset lookup)* | Custom executable for a child ACP Reviewer (overrides preset lookup) |
 | `REVIEWER_ACP_ARGS` | *(empty)* | Extra args for the child ACP Reviewer (JSON array or shell-split string) |
 | `REVIEWER_ACP_AUTH_METHOD` | *(auto)* | Explicit ACP `authenticate` methodId override (e.g. `oauth-personal`, `chatgpt`, `vertex-ai`) |
+| `PINGPONG_ENABLED` | `true` | Set to `false` / `off` / `direct` to start in Direct (Implementer-only) mode; also toggleable per prompt via **Review Loop** in Zed's composer |
 | `MAX_REVIEW_ROUNDS` | `4` | Max rounds (`1`–`100`), `unlimited` / `0` (no cap — runs until approved or stopped), or `forever` / `continuous` (never stops automatically — keeps ping-ponging until manually stopped) |
 | `REVIEWER_CAN_RUN_TESTS` | `false` | Allow Reviewer to run read-only test/lint commands |
 | `YOLO_MODE` | `false` | Auto-approve edits, deletions, commands, and MCP tools without prompting |

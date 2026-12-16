@@ -333,6 +333,8 @@ impl ModelEndpointConfig {
 pub struct AgentConfig {
     pub implementer: ModelEndpointConfig,
     pub reviewer: ModelEndpointConfig,
+    /// When false, bypasses the Reviewer and final synthesis so the Implementer answers directly.
+    pub pingpong_enabled: bool,
     pub max_review_rounds: ReviewRoundLimit,
     pub reviewer_can_run_tests: bool,
     pub yolo_mode: bool,
@@ -366,6 +368,7 @@ impl Default for AgentConfig {
                 acp_args: Vec::new(),
                 acp_auth_method: None,
             },
+            pingpong_enabled: true,
             max_review_rounds: ReviewRoundLimit::Finite(4),
             reviewer_can_run_tests: false,
             yolo_mode: false,
@@ -433,6 +436,14 @@ impl AgentConfig {
         let rev_api_key = env_non_empty("REVIEWER_API_KEY");
         let rev_base_url = env_non_empty("REVIEWER_BASE_URL");
 
+        let pingpong_enabled = env_non_empty("PINGPONG_ENABLED")
+            .or_else(|| env_non_empty("PINGPONG_MODE"))
+            .map(|v| !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off" | "direct" | "disabled" | "implementer-only"
+            ))
+            .unwrap_or(true);
+
         let max_review_rounds = env_non_empty("MAX_REVIEW_ROUNDS")
             .and_then(|v| ReviewRoundLimit::parse(&v))
             .unwrap_or(ReviewRoundLimit::Finite(4));
@@ -492,6 +503,7 @@ impl AgentConfig {
                 acp_args: rev_acp_args,
                 acp_auth_method: rev_acp_auth_method,
             },
+            pingpong_enabled,
             max_review_rounds,
             reviewer_can_run_tests,
             yolo_mode,

@@ -314,6 +314,7 @@ impl ChildAcpSession {
             let _child_process = child_guard;
             let init_tx_shared = Arc::new(std::sync::Mutex::new(Some(init_tx)));
             let init_tx_inner = init_tx_shared.clone();
+            let alive_inner = alive_for_task.clone();
 
             let res = Client
                 .v1()
@@ -1105,6 +1106,10 @@ impl ChildAcpSession {
                                         ),
                                         None => (String::new(), Vec::new(), Vec::new()),
                                     };
+
+                                    if force_drop {
+                                        alive_inner.store(false, Ordering::SeqCst);
+                                    }
 
                                     match stop_result {
                                         Ok(stop_reason) => {

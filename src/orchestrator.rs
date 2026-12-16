@@ -116,6 +116,8 @@ pub enum OrchestratorError {
 }
 
 enum PlanStage {
+    DirectRunning,
+    DirectDone,
     Implement(usize),
     Review(usize),
     Revise(usize),
@@ -205,11 +207,12 @@ impl DualModelOrchestrator {
         } else {
             Some(self.llm_factory.create(&self.config.implementer)?)
         };
-        let reviewer_client = if self.config.reviewer.provider.is_acp() {
-            None
-        } else {
-            Some(self.llm_factory.create(&self.config.reviewer)?)
-        };
+        let reviewer_client =
+            if !self.config.pingpong_enabled || self.config.reviewer.provider.is_acp() {
+                None
+            } else {
+                Some(self.llm_factory.create(&self.config.reviewer)?)
+            };
         let child_pool = self
             .child_pool
             .clone()
@@ -239,6 +242,22 @@ impl DualModelOrchestrator {
         .await?;
         if cancel.is_cancelled() {
             return Ok(cancelled_outcome(Vec::new()));
+        }
+
+        // Fast path: Ping-Pong review loop disabled ("Direct / Implementer-only" mode).
+        // Skips baseline diff capture, Reviewer, and post-approval synthesis for fast Q&A and
+        // lower token usage while preserving the Implementer's full thread history & child session.
+        if !self.config.pingpong_enabled {
+            return self
+                .run_direct_implementer_turn(
+                    implementer_client.as_deref(),
+                    &child_pool,
+                    &impl_label,
+                    user_goal,
+                    histories,
+                    cancel,
+                )
+                .await;
         }
 
         let baseline =
@@ -289,28 +308,39 @@ impl DualModelOrchestrator {
                 .with_mcp(self.mcp.clone())
                 .with_yolo_mode(self.config.yolo_mode);
 
+                let system_prompt = build_implementer_system_prompt(
+                    &self.cwd,
+                    &self.additional_directories,
+                    round,
+                    round_limit,
+                );
                 let res = self
                     .run_implementer_phase(
                         client.as_ref(),
                         &mut histories.implementer,
                         &impl_executor,
                         &impl_msg_id,
-                        round,
-                        round_limit,
+                        system_prompt,
                         cancel,
                     )
                     .await?;
                 all_recorded_edits.extend(impl_executor.take_recorded_edits().await);
                 res
             } else {
+                let system_prompt = build_implementer_system_prompt(
+                    &self.cwd,
+                    &self.additional_directories,
+                    round,
+                    round_limit,
+                );
                 let (res, child_edits) = self
                     .run_implementer_via_child_acp(
                         &child_pool,
                         &current_impl_prompt,
                         histories,
                         &impl_msg_id,
-                        round,
-                        round_limit,
+                        format!("r{round}-impl"),
+                        system_prompt,
                         cancel,
                     )
                     .await?;
@@ -576,14 +606,113 @@ impl DualModelOrchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn run_direct_implementer_turn(
+        &self,
+        implementer_client: Option<&dyn LlmClient>,
+        child_pool: &ChildSessionPool,
+        impl_label: &str,
+        user_goal: String,
+        histories: &mut ConversationHistories,
+        cancel: &CancellationToken,
+    ) -> Result<OrchestratorOutcome, OrchestratorError> {
+        let round_limit = self.config.max_review_rounds;
+        self.emit_plan(&PlanStage::DirectRunning, round_limit).await;
+
+        histories.implementer.push(LlmMessage::User {
+            text: user_goal.clone(),
+        });
+
+        let msg_id = MessageId::new(format!("direct-{}", Uuid::new_v4()));
+        self.emit_message_chunk(
+            &msg_id,
+            format!("\n### [Implementer: {impl_label} · Direct]\n\n"),
+        )
+        .await;
+
+        let system_prompt =
+            build_direct_implementer_system_prompt(&self.cwd, &self.additional_directories);
+
+        let impl_result = if let Some(client) = implementer_client {
+            let impl_executor = ToolExecutor::new(
+                self.session_id.clone(),
+                self.cwd.clone(),
+                self.bridge.clone(),
+                self.permissions.clone(),
+                ToolAccessMode::Implementer,
+            )
+            .with_additional_roots(self.additional_directories.clone())
+            .with_mcp(self.mcp.clone())
+            .with_yolo_mode(self.config.yolo_mode);
+
+            self.run_implementer_phase(
+                client,
+                &mut histories.implementer,
+                &impl_executor,
+                &msg_id,
+                system_prompt,
+                cancel,
+            )
+            .await?
+        } else {
+            let (res, _edits) = self
+                .run_implementer_via_child_acp(
+                    child_pool,
+                    &user_goal,
+                    histories,
+                    &msg_id,
+                    format!("direct-{}", Uuid::new_v4().simple()),
+                    system_prompt,
+                    cancel,
+                )
+                .await?;
+            res
+        };
+
+        self.checkpoint_histories(histories);
+
+        let stop_reason = match impl_result.stop_reason {
+            PhaseStop::Cancelled => StopReason::Cancelled,
+            PhaseStop::MaxTokens => {
+                self.emit_message_chunk(
+                    &msg_id,
+                    "\n\n*(Stopped: Implementer hit model token limit.)*\n".to_string(),
+                )
+                .await;
+                StopReason::MaxTokens
+            }
+            PhaseStop::MaxToolSteps => {
+                self.emit_message_chunk(
+                    &msg_id,
+                    "\n\n*(Stopped: Implementer reached maximum tool-call steps.)*\n".to_string(),
+                )
+                .await;
+                StopReason::MaxTurnRequests
+            }
+            PhaseStop::Refusal => StopReason::Refusal,
+            PhaseStop::Completed => {
+                self.emit_plan(&PlanStage::DirectDone, round_limit).await;
+                StopReason::EndTurn
+            }
+        };
+
+        Ok(OrchestratorOutcome {
+            stop_reason,
+            rounds_completed: 0,
+            final_verdict: None,
+            max_rounds_reached: false,
+            round_records: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_implementer_via_child_acp(
         &self,
         child_pool: &ChildSessionPool,
         round_prompt: &str,
         histories: &mut ConversationHistories,
         msg_id: &MessageId,
-        round: usize,
-        round_limit: ReviewRoundLimit,
+        tool_prefix: String,
+        system_prompt: String,
         cancel: &CancellationToken,
     ) -> Result<(ImplementerPhaseOutput, Vec<RecordedFileEdit>), OrchestratorError> {
         let (child, is_fresh) = match child_pool
@@ -619,29 +748,25 @@ impl DualModelOrchestrator {
         histories.child_implementer_session_id = Some(child.child_session_id().to_string());
 
         let prompt_text = if is_fresh {
-            let sys = build_implementer_system_prompt(
-                &self.cwd,
-                &self.additional_directories,
-                round,
-                round_limit,
-            );
             let prior = summarize_prior_history(&histories.implementer, 1);
             if prior.is_empty() {
-                format!("{sys}\n\n---\n\n{round_prompt}")
+                format!("{system_prompt}\n\n---\n\n{round_prompt}")
             } else {
-                format!("{sys}\n\nPrior conversation context:\n{prior}\n\n---\n\n{round_prompt}")
+                format!(
+                    "{system_prompt}\n\nPrior conversation context:\n{prior}\n\n---\n\n{round_prompt}"
+                )
             }
         } else {
             round_prompt.to_string()
         };
 
-        let thought_msg_id = MessageId::new(format!("impl-thought-r{round}-{}", Uuid::new_v4()));
+        let thought_msg_id = MessageId::new(format!("{tool_prefix}-thought-{}", Uuid::new_v4()));
         let turn_ctx = ChildTurnContext {
             outer_session_id: self.session_id.clone(),
             bridge: self.bridge.clone(),
             msg_id: msg_id.clone(),
             thought_msg_id,
-            tool_prefix: format!("r{round}-impl"),
+            tool_prefix,
             yolo_mode: self.config.yolo_mode,
             reviewer_can_run_tests: self.config.reviewer_can_run_tests,
             forbid_mutations: false,
@@ -993,16 +1118,9 @@ Reply ONLY with a single fenced ```json block matching:\n\
         history: &mut Vec<LlmMessage>,
         executor: &ToolExecutor,
         msg_id: &MessageId,
-        round: usize,
-        round_limit: ReviewRoundLimit,
+        system_prompt: String,
         cancel: &CancellationToken,
     ) -> Result<ImplementerPhaseOutput, OrchestratorError> {
-        let system_prompt = build_implementer_system_prompt(
-            &self.cwd,
-            &self.additional_directories,
-            round,
-            round_limit,
-        );
         let mut tools = implementer_tool_definitions();
         if let Some(mcp) = &self.mcp {
             tools.extend(mcp.tool_definitions());
@@ -1383,6 +1501,22 @@ Reply ONLY with a single fenced ```json block matching:\n\
         use PlanEntryStatus::{Completed, InProgress, Pending};
 
         let entries = match stage {
+            PlanStage::DirectRunning => vec![PlanEntry::new(
+                format!(
+                    "Respond directly ({})",
+                    self.config.implementer.display_label()
+                ),
+                High,
+                InProgress,
+            )],
+            PlanStage::DirectDone => vec![PlanEntry::new(
+                format!(
+                    "Respond directly ({})",
+                    self.config.implementer.display_label()
+                ),
+                High,
+                Completed,
+            )],
             PlanStage::Implement(r) => {
                 let lbl = round_limit.format_round_label(*r);
                 vec![
@@ -1652,6 +1786,18 @@ fn format_workspace_roots(cwd: &Path, additional_roots: &[PathBuf]) -> String {
         s.push_str("\n(Relative paths resolve against primary cwd; use absolute paths to access files inside additional workspace roots.)");
         s
     }
+}
+
+fn build_direct_implementer_system_prompt(cwd: &Path, additional_roots: &[PathBuf]) -> String {
+    let roots_desc = format_workspace_roots(cwd, additional_roots);
+    format!(
+        "You are a helpful coding assistant answering the user directly (the Ping-Pong review loop is disabled for this turn).\n\
+{roots_desc}\n\n\
+Your responsibilities:\n\
+1. Answer questions clearly and concisely, inspecting workspace files with your tools only as needed.\n\
+2. If the user asks for quick code edits or commands, apply them cleanly and report what changed.\n\
+3. Give a direct, self-contained final answer in this turn."
+    )
 }
 
 fn build_implementer_system_prompt(

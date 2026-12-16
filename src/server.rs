@@ -49,6 +49,7 @@ use crate::tools::PermissionPolicy;
 
 pub const CONFIG_ID_IMPLEMENTER_MODEL: &str = "implementer_model";
 pub const CONFIG_ID_REVIEWER_MODEL: &str = "reviewer_model";
+pub const CONFIG_ID_PINGPONG_ENABLED: &str = "pingpong_enabled";
 pub const CONFIG_ID_MAX_REVIEW_ROUNDS: &str = "max_review_rounds";
 pub const CONFIG_ID_REVIEWER_CAN_RUN_TESTS: &str = "reviewer_can_run_tests";
 pub const CONFIG_ID_YOLO_MODE: &str = "yolo_mode";
@@ -773,6 +774,26 @@ pub fn build_acp_agent(
                             )),
                             None => Err("reviewer_model expects a string model id".to_string()),
                         },
+                        CONFIG_ID_PINGPONG_ENABLED => {
+                            if let Some(b) = req.value.as_bool() {
+                                cfg.pingpong_enabled = b;
+                                Ok(())
+                            } else if let Some(val) = req.value.as_value_id() {
+                                match val.0.as_ref() {
+                                    "on" => {
+                                        cfg.pingpong_enabled = true;
+                                        Ok(())
+                                    }
+                                    "off" => {
+                                        cfg.pingpong_enabled = false;
+                                        Ok(())
+                                    }
+                                    _ => Err("pingpong_enabled must be 'on' or 'off'".to_string()),
+                                }
+                            } else {
+                                Err("pingpong_enabled must be 'on' or 'off'".to_string())
+                            }
+                        }
                         CONFIG_ID_MAX_REVIEW_ROUNDS => match req.value.as_value_id() {
                             Some(val) => {
                                 let allowed = allowed_round_option_values(cfg.max_review_rounds);
@@ -1111,6 +1132,13 @@ pub fn build_session_config_options(config: &AgentConfig) -> Vec<SessionConfigOp
             .description("Reviewer may also run read-only test/lint commands"),
     ];
 
+    let pingpong_options = vec![
+        SessionConfigSelectOption::new("on", "Ping-Pong (Implementer ↔ Reviewer)")
+            .description("Run the full Implementer and read-only Reviewer loop"),
+        SessionConfigSelectOption::new("off", "Direct (Implementer only)")
+            .description("Skip Reviewer and final synthesis for fast Q&A and lower token usage"),
+    ];
+
     let yolo_options = vec![
         SessionConfigSelectOption::new("ask", "Ask before edits & commands")
             .description("Request user permission before modifying files or running commands"),
@@ -1129,6 +1157,16 @@ pub fn build_session_config_options(config: &AgentConfig) -> Vec<SessionConfigOp
             "Control whether file edits and commands require confirmation or run automatically",
         )
         .category(SessionConfigOptionCategory::Mode),
+        SessionConfigOption::select(
+            CONFIG_ID_PINGPONG_ENABLED,
+            "Review Loop",
+            if config.pingpong_enabled { "on" } else { "off" },
+            pingpong_options,
+        )
+        .description(
+            "Toggle between multi-round Implementer ↔ Reviewer ping-pong and direct Implementer-only responses",
+        )
+        .category(SessionConfigOptionCategory::ModelConfig),
         SessionConfigOption::select(
             CONFIG_ID_IMPLEMENTER_MODEL,
             "Implementer Model",

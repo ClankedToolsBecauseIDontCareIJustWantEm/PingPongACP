@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         implementer_provider = config.implementer.provider.as_str(),
         reviewer_model = %config.reviewer.model,
         reviewer_provider = config.reviewer.provider.as_str(),
+        pingpong_enabled = config.pingpong_enabled,
         max_review_rounds = %config.max_review_rounds,
         reviewer_can_run_tests = config.reviewer_can_run_tests,
         yolo_mode = config.yolo_mode,

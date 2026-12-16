@@ -790,6 +790,76 @@ for raw in sys.stdin:
     assert!(combined_text.contains("### Final Approved Output"));
     assert!(combined_text.contains("CLEAN FINAL AGREED OUTPUT: app.txt updated to v2 fixed."));
 
+    // Verify Direct mode on a child ACP Implementer does NOT spawn the Reviewer child at all!
+    let direct_cfg = AgentConfig {
+        implementer: ModelEndpointConfig {
+            model: "default".to_string(),
+            provider: ProviderKind::Acp,
+            api_key: None,
+            base_url: None,
+            acp_command: Some("python3".to_string()),
+            acp_args: vec![
+                child_script.to_string_lossy().to_string(),
+                "impl".to_string(),
+                impl_state.to_string_lossy().to_string(),
+            ],
+            acp_auth_method: None,
+        },
+        reviewer: ModelEndpointConfig {
+            model: "default".to_string(),
+            provider: ProviderKind::Acp,
+            api_key: None,
+            base_url: None,
+            acp_command: Some("/nonexistent/reviewer-must-not-be-spawned".to_string()),
+            acp_args: Vec::new(),
+            acp_auth_method: None,
+        },
+        pingpong_enabled: false,
+        yolo_mode: true,
+        ..Default::default()
+    };
+    let direct_bridge = Arc::new(RecordingTestBridge::with_caps(
+        ClientCapabilities::new().fs(
+            FileSystemCapabilities::new()
+                .read_text_file(true)
+                .write_text_file(true),
+        ),
+    ));
+    let direct_orch = DualModelOrchestrator::new(
+        SessionId::new("outer-subproc-1"),
+        workspace.path().to_path_buf(),
+        direct_cfg,
+        direct_bridge.clone(),
+        Arc::new(Mutex::new(PermissionPolicy::default())),
+        factory.clone(),
+    )
+    .with_child_pool(pool.clone());
+    let direct_out = direct_orch
+        .run_turn(
+            &[ContentBlock::from("Quick follow-up question in Direct mode")],
+            &mut histories,
+            &cancel,
+        )
+        .await
+        .expect("Direct mode must succeed without spawning Reviewer child");
+    assert_eq!(direct_out.stop_reason, StopReason::EndTurn);
+    assert_eq!(direct_out.rounds_completed, 0);
+    assert_eq!(direct_out.final_verdict, None);
+    let direct_text: String = direct_bridge
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::AgentMessageChunk(c) => match &c.content {
+                ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(direct_text.contains("[Implementer: acp · Direct]"));
+
     pool.shutdown_all().await;
 
     // Now test mid-turn cancellation forwarding `session/cancel` to a slow child ACP process.

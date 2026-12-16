@@ -18,8 +18,8 @@ use agent_client_protocol::{
 use pingpong_acp::config::{AgentConfig, ProviderKind, ReviewRoundLimit};
 use pingpong_acp::llm::DefaultLlmClientFactory;
 use pingpong_acp::server::{
-    CONFIG_ID_IMPLEMENTER_MODEL, CONFIG_ID_MAX_REVIEW_ROUNDS, CONFIG_ID_REVIEWER_MODEL,
-    CONFIG_ID_YOLO_MODE, build_acp_agent,
+    CONFIG_ID_IMPLEMENTER_MODEL, CONFIG_ID_MAX_REVIEW_ROUNDS, CONFIG_ID_PINGPONG_ENABLED,
+    CONFIG_ID_REVIEWER_MODEL, CONFIG_ID_YOLO_MODE, build_acp_agent,
 };
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -175,9 +175,58 @@ async fn acp_v1_end_to_end_initialize_config_and_prompt() {
                     .await?;
                 let opts = new_sess.config_options.expect("config_options present");
                 assert!(opts.iter().any(|o| o.id.0.as_ref() == CONFIG_ID_YOLO_MODE));
+                assert!(opts.iter().any(|o| o.id.0.as_ref() == CONFIG_ID_PINGPONG_ENABLED));
                 assert!(opts.iter().any(|o| o.id.0.as_ref() == CONFIG_ID_IMPLEMENTER_MODEL));
                 assert!(opts.iter().any(|o| o.id.0.as_ref() == CONFIG_ID_REVIEWER_MODEL));
                 assert!(opts.iter().any(|o| o.id.0.as_ref() == CONFIG_ID_MAX_REVIEW_ROUNDS));
+
+                // 3b. session/set_config_option toggles pingpong_enabled off -> direct turn -> on
+                let pp_off = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        new_sess.session_id.clone(),
+                        CONFIG_ID_PINGPONG_ENABLED,
+                        "off",
+                    ))
+                    .block_task()
+                    .await?;
+                assert!(pp_off.config_options.iter().any(|o| {
+                    o.id.0.as_ref() == CONFIG_ID_PINGPONG_ENABLED
+                        && serde_json::to_value(o).unwrap()["currentValue"] == "off"
+                }));
+
+                let bad_pp = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        new_sess.session_id.clone(),
+                        CONFIG_ID_PINGPONG_ENABLED,
+                        "maybe",
+                    ))
+                    .block_task()
+                    .await;
+                assert_eq!(bad_pp.unwrap_err().code, ErrorCode::INVALID_PARAMS);
+
+                // Direct prompt with pingpong off completes without Reviewer!
+                let direct_resp = cx
+                    .send_request(PromptRequest::new(
+                        new_sess.session_id.clone(),
+                        vec![ContentBlock::from("Quick direct question")],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(direct_resp.stop_reason, StopReason::EndTurn);
+
+                // Re-enable pingpong for the main review loop turn below.
+                let pp_on = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        new_sess.session_id.clone(),
+                        CONFIG_ID_PINGPONG_ENABLED,
+                        "on",
+                    ))
+                    .block_task()
+                    .await?;
+                assert!(pp_on.config_options.iter().any(|o| {
+                    o.id.0.as_ref() == CONFIG_ID_PINGPONG_ENABLED
+                        && serde_json::to_value(o).unwrap()["currentValue"] == "on"
+                }));
 
                 // 4. session/set_config_option toggles YOLO mode and rejects unknown values
                 let yolo_updated = cx
@@ -278,6 +327,7 @@ async fn acp_v1_end_to_end_initialize_config_and_prompt() {
             _ => None,
         })
         .collect();
+    assert!(combined_text.contains("[Implementer: mock-implementer · Direct]"));
     assert!(combined_text.contains("[Round 1/5 - Implementer:"));
     assert!(combined_text.contains("[Round 2/5 - Reviewer:"));
     assert!(combined_text.contains("APPROVED"));
@@ -437,6 +487,15 @@ async fn acp_v1_session_persists_across_server_restart_and_replays_on_load() {
                         .await?;
                     assert_eq!(title_resp.title, "Persistent Chat Session");
 
+                    // Toggle pingpong_enabled off right before shutting down to verify it persists.
+                    cx.send_request(SetSessionConfigOptionRequest::new(
+                        new_sess.session_id.clone(),
+                        CONFIG_ID_PINGPONG_ENABLED,
+                        "off",
+                    ))
+                    .block_task()
+                    .await?;
+
                     Ok(())
                 },
             )
@@ -572,6 +631,10 @@ async fn acp_v1_session_persists_across_server_restart_and_replays_on_load() {
                     assert!(opts.iter().any(|o| {
                         o.id.0.as_ref() == CONFIG_ID_MAX_REVIEW_ROUNDS
                             && serde_json::to_value(o).unwrap()["currentValue"] == "unlimited"
+                    }));
+                    assert!(opts.iter().any(|o| {
+                        o.id.0.as_ref() == CONFIG_ID_PINGPONG_ENABLED
+                            && serde_json::to_value(o).unwrap()["currentValue"] == "off"
                     }));
 
                     let before_followup = replayed_check.lock().await.clone();
